@@ -2,6 +2,7 @@ import html
 import json
 import re
 import time
+import urllib.request
 from datetime import date, datetime, timedelta
 from urllib.parse import quote_plus, urlparse
 
@@ -11,8 +12,9 @@ from google import genai
 from google.genai import types
 from tavily import TavilyClient
 
+
 # ============================================================
-# CINERADAR 6.0 — STREAMING INTELLIGENCE
+# CINERADAR 6.0 — STREAMING INTELLIGENCE (MULTI-PROVIDER)
 # ============================================================
 
 st.set_page_config(
@@ -22,9 +24,19 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-MODELS = [
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+]
+
+GROQ_MODELS = [
+    "llama-3.3-70b-versatile",
+]
+
+XAI_MODELS = [
+    "grok-3-mini",
+    "grok-3",
 ]
 
 PLATFORMS = ["Netflix", "Prime Video"]
@@ -35,6 +47,7 @@ ITALIAN_MONTHS = {
     "luglio": 7, "agosto": 8, "settembre": 9,
     "ottobre": 10, "novembre": 11, "dicembre": 12,
 }
+
 
 # ============================================================
 # DESIGN SYSTEM
@@ -248,9 +261,13 @@ a {
 
 @st.cache_resource
 def init_clients(gemini_key: str, tavily_key: str):
-    gemini = genai.Client(
-        api_key=gemini_key,
-        http_options=types.HttpOptions(timeout=60000),
+    gemini = (
+        genai.Client(
+            api_key=gemini_key,
+            http_options=types.HttpOptions(timeout=60000),
+        )
+        if gemini_key
+        else None
     )
     tavily = TavilyClient(api_key=tavily_key)
     return gemini, tavily
@@ -338,7 +355,7 @@ def extract_json(raw: str) -> dict:
     return data
 
 
-def build_sources_context(sources: list[dict], max_chars: int = 55000) -> str:
+def build_sources_context(sources: list[dict], max_chars: int = 36000) -> str:
     chunks = []
     total = 0
     for src in sources:
@@ -348,7 +365,7 @@ def build_sources_context(sources: list[dict], max_chars: int = 55000) -> str:
             f"TITOLO: {src['title']}\n"
             f"DATA PUBBLICAZIONE: {src['published_date']}\n"
             f"URL: {src['url']}\n"
-            f"CONTENUTO:\n{(src['content'] or '')[:3500]}\n"
+            f"CONTENUTO:\n{(src['content'] or '')[:2500]}\n"
         )
         block_len = len(block) + 2
         if total + block_len > max_chars and chunks:
@@ -445,13 +462,60 @@ def search_streaming(tavily, platforms, days, extra_filter, depth, max_results):
 
 
 # ============================================================
-# GEMINI ANALYSIS
+# MULTI-PROVIDER AI ANALYSIS (GEMINI + GROQ + XAI)
 # ============================================================
 
-def analyze_sources(client, sources, platforms, days, extra_filter, model_override=None):
+def call_openai_compatible(
+    base_url: str,
+    api_key: str,
+    model: str,
+    system_instruction: str,
+    prompt: str,
+) -> dict:
+    payload = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 8192,
+        "response_format": {"type": "json_object"},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "CineRadar/6.0",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+
+    content = body["choices"][0]["message"]["content"]
+    if not content:
+        raise ValueError("Risposta vuota dal provider.")
+    return extract_json(content)
+
+
+def analyze_sources(
+    client,
+    sources,
+    platforms,
+    days,
+    extra_filter,
+    model_override=None,
+    groq_key="",
+    xai_key="",
+):
     today = date.today()
     start_date = today - timedelta(days=days)
-    source_text = build_sources_context(sources, max_chars=55000)
+    source_text = build_sources_context(sources, max_chars=36000)
 
     system_instruction = f"""
 Sei un analista OSINT specializzato nei cataloghi streaming italiani.
@@ -501,28 +565,62 @@ Restituisci SOLO JSON valido con questa struttura:
 """
 
     prompt = f"FONTI OSINT RACCOLTE:\n\n{source_text}\n\nEsegui l'analisi completa e restituisci solo il JSON."
-    models = [model_override] if model_override else MODELS
+
+    candidates = []
+    if model_override:
+        candidates = [model_override]
+    else:
+        if client:
+            candidates.extend([f"gemini:{m}" for m in GEMINI_MODELS])
+        if groq_key:
+            candidates.extend([f"groq:{m}" for m in GROQ_MODELS])
+        if xai_key:
+            candidates.extend([f"xai:{m}" for m in XAI_MODELS])
+
     errors = []
 
-    for model in models:
+    for entry in candidates:
+        provider, model_name = entry.split(":", 1)
         try:
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.1,
-                    max_output_tokens=16384,
-                    response_mime_type="application/json",
-                ),
-            )
-            if not response.text:
-                raise ValueError("Risposta Gemini vuota.")
-            return extract_json(response.text), model
-        except Exception as exc:
-            errors.append(f"{model}: {str(exc)[:300]}")
+            if provider == "gemini":
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=0.1,
+                        max_output_tokens=16384,
+                        response_mime_type="application/json",
+                    ),
+                )
+                if not response.text:
+                    raise ValueError("Risposta Gemini vuota.")
+                return extract_json(response.text), entry
 
-    raise RuntimeError("Errore Gemini:\n" + "\n".join(errors))
+            elif provider == "groq":
+                data = call_openai_compatible(
+                    "https://api.groq.com/openai/v1",
+                    groq_key,
+                    model_name,
+                    system_instruction,
+                    prompt,
+                )
+                return data, entry
+
+            elif provider == "xai":
+                data = call_openai_compatible(
+                    "https://api.x.ai/v1",
+                    xai_key,
+                    model_name,
+                    system_instruction,
+                    prompt,
+                )
+                return data, entry
+
+        except Exception as exc:
+            errors.append(f"{entry}: {str(exc)[:250]}")
+
+    raise RuntimeError("Tutti i modelli hanno fallito:\n" + "\n".join(errors))
 
 
 # ============================================================
@@ -676,9 +774,14 @@ if "scan_data" not in st.session_state:
 
 gemini_key = st.secrets.get("GEMINI_API_KEY", "").strip()
 tavily_key = st.secrets.get("TAVILY_API_KEY", "").strip()
+groq_key = st.secrets.get("GROQ_API_KEY", "").strip()
+xai_key = st.secrets.get("XAI_API_KEY", "").strip()
 
-if not gemini_key or not tavily_key:
-    st.error("Configura GEMINI_API_KEY e TAVILY_API_KEY nei Secrets di Streamlit.")
+if not tavily_key or not (gemini_key or groq_key or xai_key):
+    st.error(
+        "Configura TAVILY_API_KEY e almeno una chiave tra "
+        "GEMINI_API_KEY, GROQ_API_KEY o XAI_API_KEY nei Secrets."
+    )
     st.stop()
 
 try:
@@ -686,6 +789,14 @@ try:
 except Exception as exc:
     st.error(f"Errore inizializzazione client API: {exc}")
     st.stop()
+
+available_models = []
+if gemini_key:
+    available_models.extend([f"gemini:{m}" for m in GEMINI_MODELS])
+if groq_key:
+    available_models.extend([f"groq:{m}" for m in GROQ_MODELS])
+if xai_key:
+    available_models.extend([f"xai:{m}" for m in XAI_MODELS])
 
 st.sidebar.markdown("## CINERADAR")
 st.sidebar.caption("STREAMING INTELLIGENCE / 6.0")
@@ -696,7 +807,7 @@ days_window = st.sidebar.slider("FINESTRA TEMPORALE", min_value=1, max_value=14,
 extra_filter = st.sidebar.text_input("FILTRO TEMATICO", placeholder="Thriller, azione, horror...")
 search_depth = st.sidebar.selectbox("PROFONDITÀ RICERCA", ["basic", "advanced"], index=1)
 max_results = st.sidebar.slider("RISULTATI PER RICERCA", min_value=5, max_value=20, value=12)
-model_override = st.sidebar.selectbox("MODELLO GEMINI", ["Automatico"] + MODELS)
+model_override = st.sidebar.selectbox("MODELLO AI", ["Automatico"] + available_models)
 
 st.sidebar.divider()
 scan_button = st.sidebar.button(
@@ -709,6 +820,7 @@ scan_button = st.sidebar.button(
 if st.sidebar.button("RESET ARCHIVIO", use_container_width=True):
     st.session_state.scan_data = None
     st.rerun()
+
 
 # ============================================================
 # MAIN HEADER & EXECUTION
@@ -748,7 +860,7 @@ if scan_button:
             status.update(label="Nessuna fonte recuperata", state="error")
             st.error("Tavily non ha restituito fonti. Controlla la chiave API o modifica i filtri.")
         else:
-            st.write("02 / Analisi documentale Gemini")
+            st.write("02 / Analisi documentale AI")
             try:
                 chosen_model = None if model_override == "Automatico" else model_override
                 result, used_model = analyze_sources(
@@ -758,6 +870,8 @@ if scan_button:
                     days=days_window,
                     extra_filter=extra_filter,
                     model_override=chosen_model,
+                    groq_key=groq_key,
+                    xai_key=xai_key,
                 )
                 st.write("03 / Validazione date e deduplicazione")
                 movies, excluded = validate_movies(result.get("movies", []), sources, days_window)
@@ -779,6 +893,7 @@ if scan_button:
             except Exception as exc:
                 status.update(label="Errore durante l'analisi", state="error")
                 st.error(str(exc))
+
 
 # ============================================================
 # RESULTS DASHBOARD
@@ -929,8 +1044,8 @@ else:
         st.markdown("""
         <div class="cr-card">
             <div class="cr-brand">02 / ANALYSIS</div>
-            <div class="cr-film-title">Gemini AI</div>
-            <div class="cr-description">Estrazione titoli, date, trame, piattaforme e riferimenti documentali.</div>
+            <div class="cr-film-title">Multi-Model AI</div>
+            <div class="cr-description">Estrazione titoli, date, trame e prove tramite Gemini o Groq.</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -949,7 +1064,7 @@ st.markdown("""
 <div class="cr-footer">
     CINERADAR 6.0 // STREAMING INTELLIGENCE TERMINAL
     <br>
-    OSINT DATA COLLECTION / GEMINI ANALYSIS / TAVILY SEARCH
+    OSINT DATA COLLECTION / MULTI-PROVIDER AI / TAVILY SEARCH
     <br>
     DATA SOURCES ARE SUBJECT TO AVAILABILITY AND COVERAGE.
     RESULTS REQUIRE SOURCE-LEVEL VERIFICATION.

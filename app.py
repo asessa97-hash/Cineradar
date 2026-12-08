@@ -4,6 +4,7 @@ import re
 import time
 import urllib.request
 from datetime import date, datetime, timedelta
+from urllib.error import HTTPError
 from urllib.parse import quote_plus, urlparse
 
 import pandas as pd
@@ -25,7 +26,6 @@ st.set_page_config(
 )
 
 GEMINI_MODELS = [
-    "gemini-2.5-flash",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
 ]
@@ -494,8 +494,12 @@ def call_openai_compatible(
         method="POST",
     )
 
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
 
     content = body["choices"][0]["message"]["content"]
     if not content:
@@ -581,44 +585,56 @@ Restituisci SOLO JSON valido con questa struttura:
 
     for entry in candidates:
         provider, model_name = entry.split(":", 1)
-        try:
-            if provider == "gemini":
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.1,
-                        max_output_tokens=16384,
-                        response_mime_type="application/json",
-                    ),
-                )
-                if not response.text:
-                    raise ValueError("Risposta Gemini vuota.")
-                return extract_json(response.text), entry
+        max_attempts = 2 if provider == "gemini" else 1
 
-            elif provider == "groq":
-                data = call_openai_compatible(
-                    "https://api.groq.com/openai/v1",
-                    groq_key,
-                    model_name,
-                    system_instruction,
-                    prompt,
-                )
-                return data, entry
+        for attempt in range(max_attempts):
+            try:
+                if provider == "gemini":
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            temperature=0.1,
+                            max_output_tokens=16384,
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    if not response.text:
+                        raise ValueError("Risposta Gemini vuota.")
+                    return extract_json(response.text), entry
 
-            elif provider == "xai":
-                data = call_openai_compatible(
-                    "https://api.x.ai/v1",
-                    xai_key,
-                    model_name,
-                    system_instruction,
-                    prompt,
-                )
-                return data, entry
+                elif provider == "groq":
+                    data = call_openai_compatible(
+                        "https://api.groq.com/openai/v1",
+                        groq_key,
+                        model_name,
+                        system_instruction,
+                        prompt,
+                    )
+                    return data, entry
 
-        except Exception as exc:
-            errors.append(f"{entry}: {str(exc)[:250]}")
+                elif provider == "xai":
+                    data = call_openai_compatible(
+                        "https://api.x.ai/v1",
+                        xai_key,
+                        model_name,
+                        system_instruction,
+                        prompt,
+                    )
+                    return data, entry
+
+            except Exception as exc:
+                msg = str(exc)[:300]
+                errors.append(f"{entry} (t{attempt + 1}): {msg}")
+                if (
+                    provider == "gemini"
+                    and attempt + 1 < max_attempts
+                    and ("503" in msg or "UNAVAILABLE" in msg or "429" in msg)
+                ):
+                    time.sleep(2.5)
+                else:
+                    break
 
     raise RuntimeError("Tutti i modelli hanno fallito:\n" + "\n".join(errors))
 

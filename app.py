@@ -11,11 +11,11 @@ import streamlit as st
 from tavily import TavilyClient
 
 # ==============================================================================
-# CINERADAR v8.2 - STREAMING ENGINE (NETFLIX & PRIME VIDEO ITALIA)
+# CINERADAR v8.4 - STREAMING ENGINE (NETFLIX & PRIME VIDEO ITALIA)
 # ==============================================================================
 
 st.set_page_config(
-    page_title="CineRadar 8.2 | Streaming Radar",
+    page_title="CineRadar 8.4 | Streaming Radar",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -121,25 +121,54 @@ st.markdown(
 )
 
 # ==============================================================================
-# CONFIGURAZIONE API KEYS (STREAMLIT SECRETS O ENV)
+# CONFIGURAZIONE API KEYS (RICERCA FLESSIBILE CASE-INSENSITIVE & SEZIONI TOML)
 # ==============================================================================
-def get_secret(*keys: str) -> str:
-    for k in keys:
-        try:
-            if k in st.secrets and str(st.secrets[k]).strip():
-                return str(st.secrets[k]).strip()
-        except Exception:
-            pass
-        val = os.getenv(k, "").strip()
+def flatten_secrets(obj, prefix="") -> dict:
+    flat = {}
+    try:
+        for k, v in obj.items():
+            full_k = f"{prefix}.{k}" if prefix else str(k)
+            if hasattr(v, "items"):
+                flat.update(flatten_secrets(v, full_k))
+            else:
+                flat[str(k).upper()] = str(v).strip()
+                flat[full_k.upper()] = str(v).strip()
+    except Exception:
+        pass
+    return flat
+
+def load_all_secrets() -> dict:
+    merged = {}
+    for k, v in os.environ.items():
+        if v and v.strip():
+            merged[k.upper()] = v.strip()
+    try:
+        merged.update(flatten_secrets(st.secrets))
+    except Exception:
+        pass
+    return merged
+
+ALL_SECRETS = load_all_secrets()
+
+def get_secret(*exact_keys: str, keywords: tuple = ()) -> str:
+    for k in exact_keys:
+        val = ALL_SECRETS.get(k.upper(), "")
         if val:
             return val
+    if keywords:
+        for k, val in ALL_SECRETS.items():
+            if val and any(kw.upper() in k for kw in keywords):
+                return val
     return ""
 
-TAVILY_API_KEY = get_secret("TAVILY_API_KEY")
-GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "GOOGLE_API_KEY")
-GROQ_API_KEY = get_secret("GROQ_API_KEY")
-XAI_API_KEY = get_secret("XAI_API_KEY", "GROK_API_KEY")
-TMDB_API_KEY = get_secret("TMDB_API_KEY")
+TAVILY_API_KEY = get_secret("TAVILY_API_KEY", "TAVILY_KEY", keywords=("TAVILY",))
+GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_KEY", keywords=("GEMINI",))
+GROQ_API_KEY = get_secret("GROQ_API_KEY", "GROQ_KEY", keywords=("GROQ",))
+XAI_API_KEY = get_secret(
+    "XAI_API_KEY", "GROK_API_KEY", "XAI_KEY", "GROK_KEY", "X_AI_API_KEY",
+    keywords=("XAI", "GROK"),
+)
+TMDB_API_KEY = get_secret("TMDB_API_KEY", "TMDB_KEY", keywords=("TMDB",))
 
 DB_PATH = "cineradar.db"
 
@@ -351,7 +380,7 @@ def search_streaming_sources(platforms: list, days_window: int = 14) -> tuple[st
     return full_corpus, len(seen_urls), debug_sources
 
 # ==============================================================================
-# 2. MULTI-AGENT AI EXTRACTION (JSON OBJECT MODE + PARSER RESILIENTE)
+# 2. MULTI-AGENT AI EXTRACTION (GEMINI + GROQ + GROK xAI ATTIVI 2026)
 # ==============================================================================
 def build_extraction_prompt(corpus: str, platforms: list, max_corpus_chars: int = 24000) -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -394,7 +423,6 @@ def parse_json_items(raw: str) -> list:
     cleaned = re.sub(r"^```(?:json)?", "", cleaned).strip()
     cleaned = re.sub(r"```$", "", cleaned).strip()
 
-    # 1. Tentativo diretto su oggetto {"items": [...]} o lista [...]
     try:
         data = json.loads(cleaned)
         if isinstance(data, dict) and isinstance(data.get("items"), list):
@@ -404,7 +432,6 @@ def parse_json_items(raw: str) -> list:
     except Exception:
         pass
 
-    # 2. Estrazione sottostringa tra [ e ]
     start = cleaned.find("[")
     end = cleaned.rfind("]")
     if start != -1 and end != -1 and end > start:
@@ -414,7 +441,6 @@ def parse_json_items(raw: str) -> list:
             if isinstance(data, list):
                 return data
         except Exception:
-            # 3. Fallback resiliente oggetto-per-oggetto se il JSON è troncato a metà
             recovered = []
             for m in re.finditer(r"\{[^{}]+\}", sub):
                 try:
@@ -428,71 +454,87 @@ def parse_json_items(raw: str) -> list:
 
 def call_gemini(corpus: str, platforms: list) -> tuple[str, list, str]:
     if not GEMINI_API_KEY:
-        return "Gemini", [], "Chiave GEMINI_API_KEY non configurata"
+        return "Gemini", [], "Chiave non trovata nei Secrets"
     prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=26000)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.1,
-            "maxOutputTokens": 4096,
-            "responseMimeType": "application/json",
-        },
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=45)
-        if r.status_code != 200:
-            return "Gemini", [], f"HTTP {r.status_code}: {r.text[:160]}"
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        items = parse_json_items(text)
-        return "Gemini", items, f"OK ({len(items)} titoli)"
-    except Exception as e:
-        return "Gemini", [], f"Errore: {e}"
+    candidate_models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"]
+    last_err = ""
+    for model_id in candidate_models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={GEMINI_API_KEY}"
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 4096,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            r = requests.post(url, json=payload, timeout=45)
+            if r.status_code != 200:
+                last_err = f"{model_id} -> HTTP {r.status_code}"
+                continue
+            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            items = parse_json_items(text)
+            return "Gemini", items, f"OK via {model_id} ({len(items)} titoli)"
+        except Exception as e:
+            last_err = f"{model_id} -> {e}"
+    return "Gemini", [], f"Errore: {last_err}"
 
 def call_groq(corpus: str, platforms: list) -> tuple[str, list, str]:
     if not GROQ_API_KEY:
-        return "Groq", [], "Chiave GROQ_API_KEY non configurata"
-    prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=14000)
+        return "Groq", [], "Chiave non trovata nei Secrets"
+    prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=15000)
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    payload = {
-        "model": "llama-3.3-70b-versatile",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "max_tokens": 3000,
-        "response_format": {"type": "json_object"},
-    }
-    try:
-        r = requests.post(url, headers=headers, json=payload, timeout=40)
-        if r.status_code != 200:
-            return "Groq", [], f"HTTP {r.status_code}: {r.text[:160]}"
-        text = r.json()["choices"][0]["message"]["content"]
-        items = parse_json_items(text)
-        return "Groq", items, f"OK ({len(items)} titoli)"
-    except Exception as e:
-        return "Groq", [], f"Errore: {e}"
+    candidate_models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+    last_err = ""
+    for model_id in candidate_models:
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": 3500,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=40)
+            if r.status_code != 200:
+                last_err = f"{model_id} -> HTTP {r.status_code}"
+                continue
+            text = r.json()["choices"][0]["message"]["content"]
+            items = parse_json_items(text)
+            return "Groq", items, f"OK via {model_id} ({len(items)} titoli)"
+        except Exception as e:
+            last_err = f"{model_id} -> {e}"
+    return "Groq", [], f"Errore: {last_err}"
 
 def call_grok(corpus: str, platforms: list) -> tuple[str, list, str]:
     if not XAI_API_KEY:
-        return "Grok", [], "Chiave XAI_API_KEY non configurata"
+        return "Grok", [], "Chiave non trovata nei Secrets"
     prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=24000)
     url = "https://api.x.ai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {XAI_API_KEY}", "Content-Type": "application/json"}
-    payload = {
-        "model": "grok-2-latest",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "max_tokens": 4096,
-    }
-    try:
-        r = requests.post(url, headers=headers, json=payload, timeout=45)
-        if r.status_code != 200:
-            return "Grok", [], f"HTTP {r.status_code}: {r.text[:160]}"
-        text = r.json()["choices"][0]["message"]["content"]
-        items = parse_json_items(text)
-        return "Grok", items, f"OK ({len(items)} titoli)"
-    except Exception as e:
-        return "Grok", [], f"Errore: {e}"
+    candidate_models = ["grok-4.20-0309-non-reasoning", "grok-4.3", "grok-4.6"]
+    last_err = ""
+    for model_id in candidate_models:
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.1,
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            r = requests.post(url, headers=headers, json=payload, timeout=45)
+            if r.status_code != 200:
+                last_err = f"{model_id} -> HTTP {r.status_code}: {r.text[:100]}"
+                continue
+            text = r.json()["choices"][0]["message"]["content"]
+            items = parse_json_items(text)
+            return "Grok", items, f"OK via {model_id} ({len(items)} titoli)"
+        except Exception as e:
+            last_err = f"{model_id} -> {e}"
+    return "Grok", [], f"Errore: {last_err}"
 
 def run_parallel_agents(corpus: str, platforms: list) -> tuple[dict, dict]:
     if not corpus.strip():
@@ -662,7 +704,7 @@ init_db()
 st.markdown(
     """
     <div class="cr-header">
-        <div class="cr-title">📡 CineRadar 8.2</div>
+        <div class="cr-title">📡 CineRadar 8.4</div>
         <div class="cr-sub">Motore Multi-Agente • Calendari Ufficiali & Filtro Anti-Riciclo TMDB</div>
     </div>
     """,
@@ -762,6 +804,14 @@ if stats:
         )
 
     with st.expander("🔎 Diagnostica Fonti & Modelli AI", expanded=(stats.get("total", 0) == 0)):
+        st.markdown("**Chiavi rilevate:**")
+        st.write(
+            f"Tavily: {'✅' if TAVILY_API_KEY else '❌'} | "
+            f"Gemini: {'✅' if GEMINI_API_KEY else '❌'} | "
+            f"Groq: {'✅' if GROQ_API_KEY else '❌'} | "
+            f"Grok (xAI): {'✅' if XAI_API_KEY else '❌'} | "
+            f"TMDB: {'✅' if TMDB_API_KEY else '❌'}"
+        )
         st.markdown("**Stato Modelli AI:**")
         for k, v in st.session_state.get("agent_statuses", {}).items():
             st.write(f"- **{k}:** {v}")

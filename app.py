@@ -11,11 +11,11 @@ import streamlit as st
 from tavily import TavilyClient
 
 # ==============================================================================
-# CINERADAR v8.1 - OSINT STREAMING ENGINE (NETFLIX & PRIME VIDEO ITALIA)
+# CINERADAR v8.2 - STREAMING ENGINE (NETFLIX & PRIME VIDEO ITALIA)
 # ==============================================================================
 
 st.set_page_config(
-    page_title="CineRadar 8.1 | OSINT Streaming",
+    page_title="CineRadar 8.2 | Streaming Radar",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -123,18 +123,22 @@ st.markdown(
 # ==============================================================================
 # CONFIGURAZIONE API KEYS (STREAMLIT SECRETS O ENV)
 # ==============================================================================
-def get_secret(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-    return os.getenv(key, default).strip()
+def get_secret(*keys: str) -> str:
+    for k in keys:
+        try:
+            if k in st.secrets and str(st.secrets[k]).strip():
+                return str(st.secrets[k]).strip()
+        except Exception:
+            pass
+        val = os.getenv(k, "").strip()
+        if val:
+            return val
+    return ""
 
 TAVILY_API_KEY = get_secret("TAVILY_API_KEY")
-GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
+GEMINI_API_KEY = get_secret("GEMINI_API_KEY", "GOOGLE_API_KEY")
 GROQ_API_KEY = get_secret("GROQ_API_KEY")
-XAI_API_KEY = get_secret("XAI_API_KEY")
+XAI_API_KEY = get_secret("XAI_API_KEY", "GROK_API_KEY")
 TMDB_API_KEY = get_secret("TMDB_API_KEY")
 
 DB_PATH = "cineradar.db"
@@ -262,7 +266,7 @@ def get_history_df() -> pd.DataFrame:
     return df
 
 # ==============================================================================
-# 1. TAVILY OSINT SEARCH (SENZA BLOCCHI METADATI + PRIORITÀ DATE)
+# 1. TAVILY SEARCH (QUERY NATURALI + PRIORITÀ DATE)
 # ==============================================================================
 MESI_IT = {
     1: "gennaio", 2: "febbraio", 3: "marzo", 4: "aprile",
@@ -292,7 +296,7 @@ def prioritize_date_lines(raw_text: str, max_chars: int = 4500) -> str:
     combined = "\n".join(high_prio + ["---"] + normal)
     return combined[:max_chars]
 
-def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str, int, list]:
+def search_streaming_sources(platforms: list, days_window: int = 14) -> tuple[str, int, list]:
     if not TAVILY_API_KEY:
         raise ValueError("TAVILY_API_KEY mancante nei Secrets.")
 
@@ -304,13 +308,13 @@ def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str,
     queries = []
     if "Netflix" in platforms:
         queries.extend([
-            f"uscite Netflix Italia {mese_corrente} {anno_corrente} film serie tv",
-            f"nuovi arrivi Netflix {mese_corrente} {anno_corrente} movieplayer OR comingsoon OR badtaste OR wired",
+            f"uscite Netflix Italia {mese_corrente} {anno_corrente} calendario film serie tv",
+            f"nuovi arrivi Netflix {mese_corrente} {anno_corrente} movieplayer comingsoon",
         ])
     if "Prime Video" in platforms:
         queries.extend([
-            f"uscite Prime Video Italia {mese_corrente} {anno_corrente} film serie tv",
-            f"nuovi arrivi Prime Video {mese_corrente} {anno_corrente} movieplayer OR comingsoon OR badtaste OR wired",
+            f"uscite Prime Video Italia {mese_corrente} {anno_corrente} calendario film serie tv",
+            f"nuovi arrivi Prime Video {mese_corrente} {anno_corrente} movieplayer comingsoon",
         ])
 
     collected_blocks = []
@@ -319,13 +323,15 @@ def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str,
 
     for q in queries:
         try:
-            # Non usiamo include_domains o days rigidi perché Tavily scarta molti siti italiani privi di meta-date
             resp = client.search(
                 query=q,
                 search_depth="advanced",
                 max_results=6,
             )
-            for res in resp.get("results", []):
+            results_list = resp.get("results", [])
+            if not results_list:
+                debug_sources.append(f"⚠️ Nessun risultato Tavily per: '{q}'")
+            for res in results_list:
                 url = res.get("url", "")
                 if not url or url in seen_urls:
                     continue
@@ -334,25 +340,25 @@ def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str,
                 if any(bad in title_lower for bad in ["migliori film", "da vedere assolutamente", "classifica", "top 10"]):
                     continue
                 seen_urls.add(url)
-                debug_sources.append(f"{title} ({url})")
                 cleaned_content = prioritize_date_lines(res.get("content", ""), max_chars=4500)
+                debug_sources.append(f"✅ {title} ({len(cleaned_content)} car.) - {url}")
                 if cleaned_content:
                     collected_blocks.append(f"FONTE: {title} ({url})\n{cleaned_content}")
         except Exception as e:
-            debug_sources.append(f"Errore query '{q}': {e}")
+            debug_sources.append(f"❌ Errore Tavily '{q}': {e}")
 
     full_corpus = "\n\n==============================\n\n".join(collected_blocks)
     return full_corpus, len(seen_urls), debug_sources
 
 # ==============================================================================
-# 2. MULTI-AGENT AI EXTRACTION (PROMPT ANTI-SEO + JSON STRUTTURATO)
+# 2. MULTI-AGENT AI EXTRACTION (JSON OBJECT MODE + PARSER RESILIENTE)
 # ==============================================================================
-def build_extraction_prompt(corpus: str, platforms: list, days_window: int) -> str:
+def build_extraction_prompt(corpus: str, platforms: list, max_corpus_chars: int = 24000) -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
     mese_corrente = MESI_IT[datetime.now().month]
     anno_corrente = datetime.now().year
     plat_str = " e ".join(platforms)
-    return f"""Sei un analista OSINT specializzato nelle uscite streaming ufficiali in ITALIA ({plat_str}).
+    return f"""Sei un analista specializzato nelle uscite streaming ufficiali in ITALIA ({plat_str}).
 Data odierna: {today_str} ({mese_corrente} {anno_corrente}).
 
 OBIETTIVO:
@@ -364,77 +370,112 @@ REGOLE DI ESTRAZIONE:
 3. Indica la data di uscita in formato YYYY-MM-DD (se nel testo c'è solo il giorno es. "12 {mese_corrente}", usa "{anno_corrente}-{datetime.now().month:02d}-12"; se c'è solo il mese, usa "{anno_corrente}-{datetime.now().month:02d}-01").
 4. Se è una nuova stagione di una serie, indicalo nel titolo (es. "Nome Serie - Stagione 2").
 
-Restituisci ESCLUSIVAMENTE un array JSON valido (senza markdown, senza testo prima o dopo):
-[
-  {{
-    "title": "Titolo Ufficiale Italiano",
-    "original_title": "Titolo originale se presente, altrimenti stringa vuota",
-    "platform": "Netflix oppure Prime Video",
-    "media_type": "Film oppure Serie TV",
-    "release_date": "YYYY-MM-DD",
-    "source_hint": "Nome testata"
-  }}
-]
+Restituisci ESCLUSIVAMENTE un oggetto JSON valido con chiave "items":
+{{
+  "items": [
+    {{
+      "title": "Titolo Ufficiale Italiano",
+      "original_title": "Titolo originale se presente, altrimenti stringa vuota",
+      "platform": "Netflix oppure Prime Video",
+      "media_type": "Film oppure Serie TV",
+      "release_date": "YYYY-MM-DD"
+    }}
+  ]
+}}
 
 FONTI EDITORIALI DA ANALIZZARE:
-{corpus[:28000]}
+{corpus[:max_corpus_chars]}
 """
 
-def parse_json_array(raw: str) -> list:
+def parse_json_items(raw: str) -> list:
     if not raw:
         return []
     cleaned = raw.strip()
     cleaned = re.sub(r"^```(?:json)?", "", cleaned).strip()
     cleaned = re.sub(r"```$", "", cleaned).strip()
+
+    # 1. Tentativo diretto su oggetto {"items": [...]} o lista [...]
+    try:
+        data = json.loads(cleaned)
+        if isinstance(data, dict) and isinstance(data.get("items"), list):
+            return data["items"]
+        if isinstance(data, list):
+            return data
+    except Exception:
+        pass
+
+    # 2. Estrazione sottostringa tra [ e ]
     start = cleaned.find("[")
     end = cleaned.rfind("]")
     if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-    try:
-        data = json.loads(cleaned)
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+        sub = cleaned[start : end + 1]
+        try:
+            data = json.loads(sub)
+            if isinstance(data, list):
+                return data
+        except Exception:
+            # 3. Fallback resiliente oggetto-per-oggetto se il JSON è troncato a metà
+            recovered = []
+            for m in re.finditer(r"\{[^{}]+\}", sub):
+                try:
+                    obj = json.loads(m.group(0))
+                    if isinstance(obj, dict) and obj.get("title"):
+                        recovered.append(obj)
+                except Exception:
+                    continue
+            return recovered
+    return []
 
-def call_gemini(prompt: str) -> tuple[str, list]:
+def call_gemini(corpus: str, platforms: list) -> tuple[str, list, str]:
     if not GEMINI_API_KEY:
-        return "Gemini", []
+        return "Gemini", [], "Chiave GEMINI_API_KEY non configurata"
+    prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=26000)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 4096},
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 4096,
+            "responseMimeType": "application/json",
+        },
     }
     try:
         r = requests.post(url, json=payload, timeout=45)
-        r.raise_for_status()
+        if r.status_code != 200:
+            return "Gemini", [], f"HTTP {r.status_code}: {r.text[:160]}"
         text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return "Gemini", parse_json_array(text)
-    except Exception:
-        return "Gemini", []
+        items = parse_json_items(text)
+        return "Gemini", items, f"OK ({len(items)} titoli)"
+    except Exception as e:
+        return "Gemini", [], f"Errore: {e}"
 
-def call_groq(prompt: str) -> tuple[str, list]:
+def call_groq(corpus: str, platforms: list) -> tuple[str, list, str]:
     if not GROQ_API_KEY:
-        return "Groq", []
+        return "Groq", [], "Chiave GROQ_API_KEY non configurata"
+    prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=14000)
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
-    compact_prompt = prompt[:16500]
     payload = {
         "model": "llama-3.3-70b-versatile",
-        "messages": [{"role": "user", "content": compact_prompt}],
+        "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
         "max_tokens": 3000,
+        "response_format": {"type": "json_object"},
     }
     try:
         r = requests.post(url, headers=headers, json=payload, timeout=40)
-        r.raise_for_status()
+        if r.status_code != 200:
+            return "Groq", [], f"HTTP {r.status_code}: {r.text[:160]}"
         text = r.json()["choices"][0]["message"]["content"]
-        return "Groq", parse_json_array(text)
-    except Exception:
-        return "Groq", []
+        items = parse_json_items(text)
+        return "Groq", items, f"OK ({len(items)} titoli)"
+    except Exception as e:
+        return "Groq", [], f"Errore: {e}"
 
-def call_grok(prompt: str) -> tuple[str, list]:
+def call_grok(corpus: str, platforms: list) -> tuple[str, list, str]:
     if not XAI_API_KEY:
-        return "Grok", []
+        return "Grok", [], "Chiave XAI_API_KEY non configurata"
+    prompt = build_extraction_prompt(corpus, platforms, max_corpus_chars=24000)
     url = "https://api.x.ai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {XAI_API_KEY}", "Content-Type": "application/json"}
     payload = {
@@ -445,27 +486,30 @@ def call_grok(prompt: str) -> tuple[str, list]:
     }
     try:
         r = requests.post(url, headers=headers, json=payload, timeout=45)
-        r.raise_for_status()
+        if r.status_code != 200:
+            return "Grok", [], f"HTTP {r.status_code}: {r.text[:160]}"
         text = r.json()["choices"][0]["message"]["content"]
-        return "Grok", parse_json_array(text)
-    except Exception:
-        return "Grok", []
+        items = parse_json_items(text)
+        return "Grok", items, f"OK ({len(items)} titoli)"
+    except Exception as e:
+        return "Grok", [], f"Errore: {e}"
 
-def run_parallel_agents(corpus: str, platforms: list, days_window: int) -> dict:
+def run_parallel_agents(corpus: str, platforms: list) -> tuple[dict, dict]:
     if not corpus.strip():
-        return {"Gemini": [], "Groq": [], "Grok": []}
-    prompt = build_extraction_prompt(corpus, platforms, days_window)
+        return {"Gemini": [], "Groq": [], "Grok": []}, {"Info": "Corpus Tavily vuoto"}
     results = {}
+    statuses = {}
     with ThreadPoolExecutor(max_workers=3) as executor:
         futures = [
-            executor.submit(call_gemini, prompt),
-            executor.submit(call_groq, prompt),
-            executor.submit(call_grok, prompt),
+            executor.submit(call_gemini, corpus, platforms),
+            executor.submit(call_groq, corpus, platforms),
+            executor.submit(call_grok, corpus, platforms),
         ]
         for fut in as_completed(futures):
-            agent_name, items = fut.result()
+            agent_name, items, status_msg = fut.result()
             results[agent_name] = items
-    return results
+            statuses[agent_name] = status_msg
+    return results, statuses
 
 # ==============================================================================
 # 3. TMDB VALIDATION & ANTI-RECYCLE FILTER + ASYMMETRIC CONSENSUS
@@ -541,7 +585,6 @@ def build_consensus_and_filter(
                     "platform": platform,
                     "media_type": raw_item.get("media_type", "Film"),
                     "release_date": str(raw_item.get("release_date", "")).strip(),
-                    "source_hint": str(raw_item.get("source_hint", "")).strip(),
                     "agents": {agent_name},
                 }
             else:
@@ -551,8 +594,8 @@ def build_consensus_and_filter(
 
     now = datetime.now()
     cutoff_past = now - timedelta(days=max(days_window + 15, 35))
-    cutoff_future = now + timedelta(days=32)  # Include tutto il calendario del mese corrente
-    old_threshold = now - timedelta(days=730)  # ~24 mesi
+    cutoff_future = now + timedelta(days=32)
+    old_threshold = now - timedelta(days=730)
 
     validated_list = []
     filtered_old_count = 0
@@ -574,7 +617,6 @@ def build_consensus_and_filter(
         tmdb_rel_str = tmdb_data.get("tmdb_release_date", "")
         is_season_sequel = bool(re.search(r"stagione\s*[2-9]\d*", entry["title"], re.IGNORECASE))
 
-        # Filtro anti-riciclo: scarta solo film molto vecchi (>2 anni) estratti da 1 solo agente senza data precisa
         if strict_anti_recycle and tmdb_rel_str and not is_season_sequel:
             try:
                 tmdb_dt = datetime.strptime(tmdb_rel_str[:10], "%Y-%m-%d")
@@ -620,14 +662,14 @@ init_db()
 st.markdown(
     """
     <div class="cr-header">
-        <div class="cr-title">📡 CineRadar 8.1</div>
-        <div class="cr-sub">Motore OSINT Multi-Agente • Calendari Ufficiali & Filtro Anti-Riciclo TMDB</div>
+        <div class="cr-title">📡 CineRadar 8.2</div>
+        <div class="cr-sub">Motore Multi-Agente • Calendari Ufficiali & Filtro Anti-Riciclo TMDB</div>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-with st.expander("⚙️ Parametri Scansione OSINT", expanded=True):
+with st.expander("⚙️ Parametri Scansione", expanded=True):
     col1, col2 = st.columns([2, 1])
     with col1:
         selected_platforms = st.multiselect(
@@ -655,12 +697,13 @@ with st.expander("⚙️ Parametri Scansione OSINT", expanded=True):
             value=False,
         )
 
-    run_btn = st.button("🚀 Avvia Scansione OSINT", type="primary", use_container_width=True)
+    run_btn = st.button("🚀 Avvia Scansione", type="primary", use_container_width=True)
 
 if "last_results" not in st.session_state:
     st.session_state["last_results"] = []
     st.session_state["last_stats"] = {}
     st.session_state["debug_sources"] = []
+    st.session_state["agent_statuses"] = {}
 
 if run_btn:
     if not selected_platforms:
@@ -669,12 +712,12 @@ if run_btn:
         st.error("Configura TAVILY_API_KEY nei Secrets di Streamlit Cloud.")
     else:
         seen_before = load_seen_keys()
-        with st.status("Esecuzione pipeline OSINT in corso...", expanded=True) as status:
+        with st.status("Esecuzione scansione in corso...", expanded=True) as status:
             st.write("🔍 Interrogazione calendari editoriali italiani via Tavily...")
-            corpus, n_sources, debug_sources = search_streaming_osint(selected_platforms, days_window)
+            corpus, n_sources, debug_sources = search_streaming_sources(selected_platforms, days_window)
 
             st.write(f"🧠 Analisi parallela Multi-Agente su {n_sources} fonti selezionate...")
-            agent_outputs = run_parallel_agents(corpus, selected_platforms, days_window)
+            agent_outputs, agent_statuses = run_parallel_agents(corpus, selected_platforms)
 
             st.write("🎬 Validazione date su TMDB & Consensus Engine asimmetrico...")
             results, filtered_old, agent_counts = build_consensus_and_filter(
@@ -691,6 +734,7 @@ if run_btn:
 
             st.session_state["last_results"] = results
             st.session_state["debug_sources"] = debug_sources
+            st.session_state["agent_statuses"] = agent_statuses
             st.session_state["last_stats"] = {
                 "total": len(results),
                 "new": new_count,
@@ -717,7 +761,11 @@ if stats:
             f"Groq ({ag.get('Groq', 0)}) • Grok ({ag.get('Grok', 0)})"
         )
 
-    with st.expander("🔎 Diagnostica Fonti Tavily", expanded=False):
+    with st.expander("🔎 Diagnostica Fonti & Modelli AI", expanded=(stats.get("total", 0) == 0)):
+        st.markdown("**Stato Modelli AI:**")
+        for k, v in st.session_state.get("agent_statuses", {}).items():
+            st.write(f"- **{k}:** {v}")
+        st.markdown("**Fonti Tavily:**")
         for s in st.session_state.get("debug_sources", []):
             st.write(f"- {s}")
 
@@ -725,7 +773,7 @@ tab_live, tab_history = st.tabs(["🎬 Risultati Scansione", "🗄️ Storico Da
 
 with tab_live:
     if not results:
-        st.info("Nessun risultato visualizzato. Se hai appena avviato la scansione, controlla i contatori sopra o l'elenco Diagnostica Fonti Tavily.")
+        st.info("Nessun risultato visualizzato. Apri **Diagnostica Fonti & Modelli AI** qui sopra per vedere il dettaglio tecnico della risposta.")
     else:
         f_col1, f_col2, f_col3 = st.columns(3)
         with f_col1:

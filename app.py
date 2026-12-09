@@ -1,8 +1,11 @@
+from difflib import SequenceMatcher
 import html
 import json
 import re
+import sqlite3
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from urllib.error import HTTPError
 from urllib.parse import quote_plus, urlparse
@@ -15,15 +18,18 @@ from tavily import TavilyClient
 
 
 # ============================================================
-# CINERADAR 6.0 — STREAMING INTELLIGENCE (MULTI-PROVIDER)
+# CINERADAR 7.1 — INTELLIGENCE PRO
 # ============================================================
 
 st.set_page_config(
-    page_title="CineRadar 6.0 | Streaming Intelligence",
+    page_title="CineRadar 7.1 | Intelligence Pro",
     page_icon="🎬",
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+APP_VERSION = "7.1"
+DB_PATH = "cineradar.db"
 
 GEMINI_MODELS = [
     "gemini-3.8-flash",
@@ -37,8 +43,8 @@ GROQ_MODELS = [
 ]
 
 XAI_MODELS = [
-    "grok-3-mini",
-    "grok-3",
+    "grok-4-fast",
+    "grok-4.3",
 ]
 
 PLATFORMS = ["Netflix", "Prime Video"]
@@ -60,13 +66,13 @@ st.markdown("""
 @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap');
 
 :root {
-    --bg: #090c12;
-    --panel: #111722;
-    --panel2: #151e2b;
-    --border: #253142;
-    --red: #ef4056;
-    --text: #edf2f8;
-    --muted: #8c9aad;
+    --bg: #080d15;
+    --panel: #111a28;
+    --panel2: #182437;
+    --border: #29394e;
+    --red: #f0445c;
+    --text: #edf3fa;
+    --muted: #91a1b5;
 }
 
 html, body, [class*="css"] {
@@ -75,7 +81,7 @@ html, body, [class*="css"] {
 
 .stApp {
     background:
-        radial-gradient(ellipse at 85% 0%, #202c42 0%, transparent 35%),
+        radial-gradient(ellipse at 85% 0%, #202e45 0%, transparent 36%),
         var(--bg);
     color: var(--text);
 }
@@ -85,13 +91,13 @@ header[data-testid="stHeader"] {
 }
 
 .block-container {
+    max-width: 1550px;
     padding-top: 1.5rem;
     padding-bottom: 4rem;
-    max-width: 1500px;
 }
 
 [data-testid="stSidebar"] {
-    background: #0c111a;
+    background: #0c131e;
     border-right: 1px solid var(--border);
 }
 
@@ -102,19 +108,19 @@ header[data-testid="stHeader"] {
     padding: 16px;
 }
 
+[data-testid="stMetricValue"] {
+    color: white;
+    font-weight: 800;
+}
+
 [data-testid="stMetricLabel"] {
     color: var(--muted);
 }
 
-[data-testid="stMetricValue"] {
-    color: var(--text);
-    font-weight: 800;
-}
-
 .stButton > button {
     border-radius: 9px;
-    font-weight: 800;
     min-height: 43px;
+    font-weight: 800;
     border: 1px solid var(--border);
 }
 
@@ -125,175 +131,391 @@ header[data-testid="stHeader"] {
 }
 
 .stButton > button[kind="primary"]:hover {
-    background: #ff5268;
-    border-color: #ff5268;
+    background: #ff6075;
+    border-color: #ff6075;
+}
+
+.cr-header {
+    background: linear-gradient(110deg, #182438, #101824 65%, #351b29);
+    border: 1px solid #35465e;
+    border-radius: 18px;
+    padding: 28px;
+    margin-bottom: 24px;
+}
+
+.cr-brand {
+    color: var(--red);
+    font-size: 12px;
+    letter-spacing: 5px;
+    font-weight: 800;
+}
+
+.cr-title {
+    font-size: clamp(32px, 5vw, 55px);
+    font-weight: 800;
+    line-height: 1.1;
+    color: white;
+    margin-top: 9px;
+}
+
+.cr-subtitle {
+    color: #a9b8cb;
+    font-size: 12px;
+    margin-top: 12px;
+    letter-spacing: 1px;
+}
+
+.cr-card {
+    background: linear-gradient(145deg, #172438, #101824);
+    border: 1px solid #2b3c53;
+    border-radius: 13px;
+    padding: 18px;
+    margin-bottom: 12px;
+}
+
+.cr-card-flex {
+    display: flex;
+    gap: 18px;
+    align-items: flex-start;
+}
+
+.cr-poster {
+    width: 92px;
+    min-width: 92px;
+    border-radius: 8px;
+    border: 1px solid #35465e;
+    object-fit: cover;
+}
+
+.cr-tag {
+    display: inline-block;
+    padding: 5px 9px;
+    border-radius: 5px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    margin-right: 5px;
+}
+
+.cr-netflix {
+    background: #501a25;
+    color: #ff7889;
+}
+
+.cr-prime {
+    background: #123b52;
+    color: #72d0ff;
+}
+
+.cr-confirmed {
+    background: #123c30;
+    color: #61e3ad;
+}
+
+.cr-probable {
+    background: #45351c;
+    color: #f3cb76;
+}
+
+.cr-review {
+    background: #373440;
+    color: #c7bddb;
+}
+
+.cr-new {
+    background: #3b1d54;
+    color: #d7a6ff;
+}
+
+.cr-film-title {
+    font-size: 21px;
+    font-weight: 800;
+    margin: 10px 0;
+    color: white;
+}
+
+.cr-meta {
+    color: #9cacc0;
+    font-size: 12px;
+    line-height: 2;
+}
+
+.cr-description {
+    color: #d3dce8;
+    font-size: 13px;
+    line-height: 1.7;
+}
+
+.cr-mono {
+    font-family: 'DM Mono', monospace;
+    font-size: 11px;
+    color: #91a2b8;
 }
 
 div[data-testid="stExpander"] {
     background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
-}
-
-.stTabs [data-baseweb="tab"] {
-    color: var(--muted);
-    font-weight: 700;
+    border-radius: 11px;
 }
 
 .stTabs [aria-selected="true"] {
     color: var(--red) !important;
 }
 
-.cr-header {
-    background: linear-gradient(110deg, #171e2b, #101722 65%, #301822);
-    border: 1px solid #354153;
-    border-radius: 18px;
-    padding: 26px 30px;
-    margin-bottom: 25px;
-}
-
-.cr-brand {
-    font-size: 13px;
-    letter-spacing: 5px;
-    color: #ef4056;
-    font-weight: 800;
-}
-
-.cr-title {
-    font-size: clamp(30px, 5vw, 52px);
-    line-height: 1.1;
-    font-weight: 800;
-    margin-top: 9px;
-    color: white;
-}
-
-.cr-subtitle {
-    color: #a9b5c5;
-    margin-top: 9px;
-    font-size: 13px;
-}
-
-.cr-card {
-    background: linear-gradient(145deg, #151e2b, #101722);
-    border: 1px solid #2a384b;
-    border-radius: 13px;
-    padding: 17px;
-    margin-bottom: 12px;
-}
-
-.cr-tag {
-    display: inline-block;
-    padding: 5px 10px;
-    border-radius: 5px;
-    font-size: 10px;
-    font-weight: 800;
-    letter-spacing: 1px;
-    margin-right: 6px;
-}
-
-.cr-netflix {
-    background: #491820;
-    color: #ff6575;
-}
-
-.cr-prime {
-    background: #12354a;
-    color: #65caff;
-}
-
-.cr-confirmed {
-    background: #123b30;
-    color: #56dfa9;
-}
-
-.cr-probable {
-    background: #44351c;
-    color: #f3c76e;
-}
-
-.cr-review {
-    background: #34313c;
-    color: #c3b9d8;
-}
-
-.cr-film-title {
-    font-size: 21px;
-    font-weight: 800;
-    margin: 12px 0 8px;
-    color: #fff;
-}
-
-.cr-meta {
-    color: #9eacbd;
-    font-size: 12px;
-    line-height: 2;
-}
-
-.cr-description {
-    color: #d3dbe6;
-    font-size: 13px;
-    line-height: 1.7;
+a {
+    color: #ff7184 !important;
 }
 
 .cr-footer {
-    color: #718096;
+    color: #74869c;
     font-family: 'DM Mono', monospace;
     font-size: 10px;
-    border-top: 1px solid #253142;
+    border-top: 1px solid var(--border);
     padding-top: 15px;
     margin-top: 35px;
-}
-
-.cr-mono {
-    font-family: 'DM Mono', monospace;
-    color: #91a1b5;
-    font-size: 11px;
-}
-
-a {
-    color: #ff687b !important;
 }
 </style>
 """, unsafe_allow_html=True)
 
 
 # ============================================================
-# CLIENT
+# API CLIENTS
 # ============================================================
 
 @st.cache_resource
-def init_clients(gemini_key: str, tavily_key: str):
-    gemini = (
-        genai.Client(
-            api_key=gemini_key,
-            http_options=types.HttpOptions(timeout=60000),
-        )
-        if gemini_key
-        else None
-    )
+def get_clients(gemini_key, tavily_key):
+    gemini = genai.Client(
+        api_key=gemini_key,
+        http_options=types.HttpOptions(timeout=90000),
+    ) if gemini_key else None
+
     tavily = TavilyClient(api_key=tavily_key)
     return gemini, tavily
 
 
 # ============================================================
-# UTILITY
+# DATABASE
 # ============================================================
 
-def safe_text(value) -> str:
+def db_connect():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_database():
+    with db_connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                model TEXT,
+                days INTEGER,
+                platforms TEXT,
+                coverage TEXT,
+                movie_count INTEGER,
+                source_count INTEGER,
+                elapsed REAL,
+                payload TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_scans_timestamp
+            ON scans(timestamp)
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS seen_movies (
+                title_norm TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                first_seen TEXT NOT NULL,
+                PRIMARY KEY (title_norm, platform)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tmdb_cache (
+                title_norm TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+
+def save_scan(data):
+    with db_connect() as conn:
+        conn.execute("""
+            INSERT INTO scans (
+                timestamp, model, days, platforms,
+                coverage, movie_count, source_count,
+                elapsed, payload
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            data["timestamp"],
+            data["model"],
+            data["days"],
+            json.dumps(data["platforms"], ensure_ascii=False),
+            data["coverage"],
+            len(data["movies"]),
+            len(data["sources"]),
+            data["elapsed"],
+            json.dumps(data, ensure_ascii=False),
+        ))
+
+
+def tag_and_update_seen_movies(movies):
+    today_iso = date.today().isoformat()
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT title_norm, platform FROM seen_movies"
+        ).fetchall()
+        known = {(r["title_norm"], r["platform"]) for r in rows}
+
+        for movie in movies:
+            key = (normalize_title(movie["title"]), movie["platform"])
+            if key not in known:
+                movie["is_new"] = True
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO seen_movies (title_norm, platform, first_seen)
+                    VALUES (?, ?, ?)
+                    """,
+                    (key[0], key[1], today_iso),
+                )
+                known.add(key)
+            else:
+                movie["is_new"] = False
+    return movies
+
+
+def get_history(limit=30):
+    with db_connect() as conn:
+        rows = conn.execute("""
+            SELECT id, timestamp, model, movie_count,
+                   source_count, elapsed
+            FROM scans
+            ORDER BY id DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_scan(scan_id):
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT payload FROM scans WHERE id = ?",
+            (scan_id,),
+        ).fetchone()
+
+    return json.loads(row["payload"]) if row else None
+
+
+def delete_history():
+    with db_connect() as conn:
+        conn.execute("DELETE FROM scans")
+        conn.execute("DELETE FROM seen_movies")
+        try:
+            conn.execute("DELETE FROM sqlite_sequence WHERE name='scans'")
+        except sqlite3.OperationalError:
+            pass
+
+
+# ============================================================
+# UTILITIES
+# ============================================================
+
+def safe_text(value):
     return html.escape(str(value or ""))
 
 
-def imdb_search(title: str) -> str:
-    return "https://www.imdb.com/find/?q=" + quote_plus(title) + "&s=tt"
+def safe_md_label(value):
+    text = str(value or "").replace("[", "(").replace("]", ")")
+    return html.escape(text)
 
 
-def valid_imdb_url(url: str) -> bool:
+def clean_for_match(value):
+    text = str(value or "").lower()
+    text = text.replace("’", "'").replace("‘", "'").replace("`", "'")
+    text = text.replace("–", "-").replace("—", "-")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def clean_source_text(raw_text):
+    if not raw_text:
+        return ""
+    lines = []
+    seen_lines = set()
+    for line in str(raw_text).splitlines():
+        stripped = re.sub(r"\s+", " ", line).strip()
+        if len(stripped) < 25:
+            continue
+        low = stripped.lower()
+        if any(
+            noise in low
+            for noise in (
+                "accetta i cookie",
+                "informativa sulla privacy",
+                "gestisci consenso",
+                "tutti i diritti riservati",
+                "iscriviti alla newsletter",
+            )
+        ):
+            continue
+        if stripped not in seen_lines:
+            seen_lines.add(stripped)
+            lines.append(stripped)
+    return "\n".join(lines)
+
+
+def normalize_platform(value):
+    text = str(value or "").lower()
+
+    if "netflix" in text:
+        return "Netflix"
+
+    if "prime" in text or "amazon" in text:
+        return "Prime Video"
+
+    return ""
+
+
+def normalize_title(value):
+    text = clean_for_match(value)
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def titles_similar(t1, t2):
+    n1 = normalize_title(t1)
+    n2 = normalize_title(t2)
+    if not n1 or not n2:
+        return False
+    if n1 == n2:
+        return True
+    if min(len(n1), len(n2)) >= 6 and (n1 in n2 or n2 in n1):
+        return True
+    return SequenceMatcher(None, n1, n2).ratio() >= 0.82
+
+
+def imdb_search(title):
+    return (
+        "https://www.imdb.com/find/?q="
+        + quote_plus(title)
+        + "&s=tt"
+    )
+
+
+def valid_imdb_url(url):
     try:
-        parsed = urlparse(url.strip())
-        if parsed.scheme not in {"http", "https"}:
-            return False
+        parsed = urlparse(str(url).strip())
         host = (parsed.netloc or "").lower()
-        return host == "imdb.com" or host.endswith(".imdb.com")
+
+        return (
+            parsed.scheme in {"http", "https"}
+            and (
+                host == "imdb.com"
+                or host.endswith(".imdb.com")
+            )
+        )
     except Exception:
         return False
 
@@ -309,664 +531,1357 @@ def parse_release_date(value):
     except ValueError:
         pass
 
-    match = re.search(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b", text)
+    match = re.search(
+        r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b",
+        text
+    )
+
     if match:
         try:
-            return date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+            return date(
+                int(match.group(3)),
+                int(match.group(2)),
+                int(match.group(1)),
+            )
         except ValueError:
             pass
 
-    match = re.search(r"\b(\d{1,2})\s+([a-zàèéìòù]+)\s+(\d{4})\b", text)
+    match = re.search(
+        r"\b(\d{1,2})\s+([a-zàèéìòù]+)\s+(\d{4})\b",
+        text
+    )
+
     if match:
         month = ITALIAN_MONTHS.get(match.group(2))
+
         if month:
             try:
-                return date(int(match.group(3)), month, int(match.group(1)))
+                return date(
+                    int(match.group(3)),
+                    month,
+                    int(match.group(1)),
+                )
             except ValueError:
                 pass
 
     return None
 
 
-def normalize_platform(value) -> str:
-    text = str(value or "").lower()
-    if "netflix" in text:
-        return "Netflix"
-    if "prime" in text or "amazon" in text:
-        return "Prime Video"
-    return ""
-
-
-def extract_json(raw: str) -> dict:
-    cleaned = raw.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+def extract_json(raw):
+    cleaned = str(raw or "").strip()
+    cleaned = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        cleaned,
+        flags=re.I
+    )
     cleaned = re.sub(r"\s*```$", "", cleaned)
 
     try:
-        data = json.loads(cleaned)
+        result = json.loads(cleaned)
     except json.JSONDecodeError:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
+
         if start < 0 or end <= start:
-            raise ValueError("JSON non valido nella risposta del modello.")
-        data = json.loads(cleaned[start:end + 1])
+            raise ValueError("JSON non valido.")
 
-    if not isinstance(data, dict):
-        raise ValueError("Formato JSON non valido: atteso un oggetto.")
+        result = json.loads(cleaned[start:end + 1])
 
-    return data
+    if not isinstance(result, dict):
+        raise ValueError("La risposta AI non è un oggetto JSON.")
+
+    return result
 
 
-def build_sources_context(sources: list[dict], max_chars: int = 18000) -> str:
-    chunks = []
-    total = 0
-    for src in sources:
-        block = (
-            f"SOURCE ID: {src['id']}\n"
-            f"PIATTAFORMA RICERCATA: {src['platform_hint']}\n"
-            f"TITOLO: {src['title']}\n"
-            f"DATA PUBBLICAZIONE: {src['published_date']}\n"
-            f"URL: {src['url']}\n"
-            f"CONTENUTO:\n{(src['content'] or '')[:1800]}\n"
+# ============================================================
+# TMDB ENRICHMENT (OPTIONAL, CACHED)
+# ============================================================
+
+def tmdb_request(endpoint, tmdb_key):
+    url = f"https://api.themoviedb.org/3{endpoint}"
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": f"CineRadar/{APP_VERSION}",
+    }
+    if len(tmdb_key) > 45:
+        headers["Authorization"] = f"Bearer {tmdb_key}"
+    else:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}api_key={quote_plus(tmdb_key)}"
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_tmdb_metadata(title, tmdb_key):
+    norm = normalize_title(title)
+    if not norm or not tmdb_key:
+        return None
+
+    with db_connect() as conn:
+        cached = conn.execute(
+            "SELECT payload FROM tmdb_cache WHERE title_norm = ?",
+            (norm,),
+        ).fetchone()
+        if cached:
+            return json.loads(cached["payload"])
+
+    try:
+        search_data = tmdb_request(
+            f"/search/movie?query={quote_plus(title)}&language=it-IT&include_adult=false",
+            tmdb_key,
         )
-        block_len = len(block) + 2
-        if total + block_len > max_chars and chunks:
-            break
-        chunks.append(block)
-        total += block_len
-    return "\n\n".join(chunks)
+        results = search_data.get("results") or []
+        if not results:
+            return None
+
+        # Preferisci corrispondenza titolo esatta o il primo risultato più popolare
+        best = results[0]
+        for candidate in results[:5]:
+            if (
+                normalize_title(candidate.get("title")) == norm
+                or normalize_title(candidate.get("original_title")) == norm
+            ):
+                best = candidate
+                break
+
+        movie_id = best["id"]
+        details = tmdb_request(
+            f"/movie/{movie_id}?language=it-IT&append_to_response=credits,external_ids",
+            tmdb_key,
+        )
+
+        crew = (details.get("credits") or {}).get("crew") or []
+        directors = [
+            p["name"] for p in crew
+            if p.get("job") == "Director" and p.get("name")
+        ]
+        cast_list = (details.get("credits") or {}).get("cast") or []
+        top_cast = [
+            p["name"] for p in cast_list[:5] if p.get("name")
+        ]
+        genres = [
+            g["name"] for g in (details.get("genres") or []) if g.get("name")
+        ]
+
+        imdb_id = (details.get("external_ids") or {}).get("imdb_id") or ""
+        poster_path = details.get("poster_path") or ""
+        vote = details.get("vote_average")
+
+        meta = {
+            "director": ", ".join(directors),
+            "cast": ", ".join(top_cast),
+            "genre": ", ".join(genres),
+            "imdb_rating": f"{vote:.1f}/10 (TMDB)" if vote else "",
+            "imdb_url": f"https://www.imdb.com/title/{imdb_id}/" if imdb_id else "",
+            "poster_url": f"https://image.tmdb.org/t/p/w342{poster_path}" if poster_path else "",
+            "overview": str(details.get("overview") or "").strip(),
+        }
+
+        with db_connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tmdb_cache (title_norm, payload, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (norm, json.dumps(meta, ensure_ascii=False), date.today().isoformat()),
+            )
+        return meta
+
+    except Exception:
+        return None
+
+
+def enrich_movies_with_tmdb(movies, tmdb_key):
+    if not tmdb_key or not movies:
+        return movies
+
+    targets = [
+        m for m in movies
+        if m["status"] in ("Verificato", "Probabile")
+    ]
+    if not targets:
+        return movies
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        future_map = {
+            executor.submit(fetch_tmdb_metadata, m["title"], tmdb_key): m
+            for m in targets
+        }
+        for future in as_completed(future_map):
+            movie = future_map[future]
+            meta = future.result()
+            if not meta:
+                continue
+
+            if meta.get("poster_url"):
+                movie["poster_url"] = meta["poster_url"]
+            if meta.get("director") and movie["director"] == "Non specificato":
+                movie["director"] = meta["director"]
+            if meta.get("cast") and movie["cast"] == "Non specificato":
+                movie["cast"] = meta["cast"]
+            if meta.get("genre") and movie["genre"] == "Non specificato":
+                movie["genre"] = meta["genre"]
+            if meta.get("imdb_rating") and movie["imdb_rating"] == "Non indicato":
+                movie["imdb_rating"] = meta["imdb_rating"]
+            if meta.get("imdb_url") and not movie["imdb_url"]:
+                movie["imdb_url"] = meta["imdb_url"]
+            if meta.get("overview") and not movie["plot"]:
+                movie["plot"] = meta["overview"]
+            if meta.get("overview") and not movie["description"]:
+                movie["description"] = meta["overview"][:220] + (
+                    "..." if len(meta["overview"]) > 220 else ""
+                )
+
+    return movies
 
 
 # ============================================================
-# TAVILY OSINT SEARCH
+# TAVILY SEARCH
 # ============================================================
 
-def search_streaming(tavily, platforms, days, extra_filter, depth, max_results):
+def search_one(tavily, platform, query, topic, depth, max_results, days):
+    kwargs = {
+        "query": query,
+        "topic": topic,
+        "search_depth": depth,
+        "max_results": max_results,
+        "include_raw_content": "text",
+        "include_answer": False,
+        "exclude_domains": ["youtube.com", "youtu.be"],
+    }
+
+    if topic == "news":
+        kwargs["days"] = max(days, 7)
+    else:
+        kwargs["country"] = "italy"
+
+    response = tavily.search(**kwargs)
+    results = []
+
+    for item in response.get("results", []):
+        url = str(item.get("url") or "").strip()
+        content = str(item.get("content") or "").strip()
+        raw = clean_source_text(item.get("raw_content") or "")
+
+        if not url or not (content or raw):
+            continue
+
+        results.append({
+            "platform_hint": platform,
+            "title": item.get("title", ""),
+            "url": url,
+            "published_date": item.get("published_date", ""),
+            "snippet": content,
+            "content": (
+                f"ESTRATTO:\n{content}\n\nPAGINA:\n{raw}"
+                if raw
+                else f"ESTRATTO:\n{content}"
+            ),
+            "score": item.get("score", 0),
+        })
+
+    return results
+
+
+def search_streaming(
+    tavily,
+    platforms,
+    days,
+    extra_filter,
+    depth,
+    max_results,
+):
+    today = date.today()
+    month = list(ITALIAN_MONTHS.keys())[today.month - 1]
+    month_year = f"{month} {today.year}"
+
     extra = (extra_filter or "").strip()
+
     if extra.lower() == "tutti":
         extra = ""
 
-    today = date.today()
-    month_name = [
-        k for k, v in ITALIAN_MONTHS.items() if v == today.month
-    ][0]
-    month_year = f"{month_name} {today.year}"
-
-    queries = []
+    tasks = []
 
     for platform in platforms:
         if platform == "Netflix":
-            queries.extend([
+            tasks.extend([
                 (
                     platform,
-                    f"film Netflix Italia uscite {month_year} catalogo novità {extra}".strip(),
+                    f"film Netflix Italia catalogo novità {month_year} {extra}".strip(),
                     "general",
                 ),
                 (
                     platform,
-                    f"Netflix nuovi film aggiunti catalogo Italia questa settimana {extra}".strip(),
+                    f"nuovi film Netflix Italia disponibili questa settimana {extra}".strip(),
                     "news",
                 ),
-            ])
-        if platform == "Prime Video":
-            queries.extend([
                 (
                     platform,
-                    f"film Prime Video Italia uscite {month_year} catalogo novità {extra}".strip(),
+                    f"Netflix Italia nuovi film catalogo usciti {extra}".strip(),
                     "general",
-                ),
-                (
-                    platform,
-                    f"Amazon Prime Video nuovi film aggiunti catalogo Italia questa settimana {extra}".strip(),
-                    "news",
                 ),
             ])
 
-    sources = []
-    seen_urls = set()
+        elif platform == "Prime Video":
+            tasks.extend([
+                (
+                    platform,
+                    f"film Prime Video Italia catalogo novità {month_year} {extra}".strip(),
+                    "general",
+                ),
+                (
+                    platform,
+                    f"nuovi film Prime Video Italia disponibili questa settimana {extra}".strip(),
+                    "news",
+                ),
+                (
+                    platform,
+                    f"Amazon Prime Video Italia film aggiunti catalogo {extra}".strip(),
+                    "general",
+                ),
+            ])
+
+    all_results = []
     errors = []
 
     progress = st.progress(0)
     status = st.empty()
 
-    for idx, (platform, query, topic) in enumerate(queries):
-        status.caption(f"Ricerca {idx + 1}/{len(queries)} — {platform} — {topic}")
-        try:
-            kwargs = {
-                "query": query,
-                "topic": topic,
-                "search_depth": depth,
-                "max_results": max_results,
-                "include_raw_content": "text",
-                "include_answer": False,
-                "exclude_domains": ["youtube.com", "youtu.be"],
-            }
-            if topic == "news":
-                kwargs["days"] = max(days, 7)
-            else:
-                kwargs["country"] = "italy"
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {
+            executor.submit(
+                search_one,
+                tavily,
+                platform,
+                query,
+                topic,
+                depth,
+                max_results,
+                days,
+            ): (platform, topic)
+            for platform, query, topic in tasks
+        }
 
-            response = tavily.search(**kwargs)
-            for item in response.get("results", []):
-                url = (item.get("url") or "").strip()
-                if not url or url in seen_urls:
-                    continue
+        completed = 0
 
-                snippet = (item.get("content") or "").strip()
-                raw = (item.get("raw_content") or "").strip()
+        for future in as_completed(futures):
+            platform, topic = futures[future]
 
-                if not snippet and not raw:
-                    continue
-
-                combined_content = (
-                    f"ESTRATTO MIRATO:\n{snippet}\n\nTESTO PAGINA:\n{raw}"
-                    if raw
-                    else snippet
+            try:
+                all_results.extend(future.result())
+            except Exception as exc:
+                errors.append(
+                    f"{platform} / {topic}: {str(exc)[:200]}"
                 )
 
-                seen_urls.add(url)
-                sources.append({
-                    "id": f"S{len(sources) + 1:03d}",
-                    "platform_hint": platform,
-                    "title": item.get("title", ""),
-                    "url": url,
-                    "published_date": item.get("published_date", ""),
-                    "content": combined_content,
-                    "score": item.get("score", 0),
-                })
-        except Exception as exc:
-            errors.append(f"{platform} ({topic}): {str(exc)[:200]}")
+            completed += 1
+            progress.progress(completed / len(futures))
+            status.caption(
+                f"Ricerca OSINT: {completed}/{len(futures)}"
+            )
 
-        progress.progress((idx + 1) / len(queries))
-
-    status.empty()
     progress.empty()
+    status.empty()
 
-    sources.sort(key=lambda x: str(x.get("published_date") or ""), reverse=True)
+    unique = {}
+    for item in all_results:
+        url = item["url"].rstrip("/").lower()
+        if url not in unique:
+            unique[url] = item
+        else:
+            old = unique[url]
+            if item["content"] not in old["content"]:
+                old["content"] += "\n\n" + item["content"]
+
+    sources = list(unique.values())
+
+    sources.sort(
+        key=lambda x: str(x.get("published_date") or ""),
+        reverse=True,
+    )
+
+    for index, src in enumerate(sources, start=1):
+        src["id"] = f"S{index:03d}"
+
     return sources, errors
 
 
+def build_sources_context(sources, max_chars=24000, per_source_limit=2000):
+    chunks = []
+    total = 0
+
+    for src in sources:
+        block = (
+            f"SOURCE ID: {src['id']}\n"
+            f"PIATTAFORMA: {src['platform_hint']}\n"
+            f"TITOLO: {src['title']}\n"
+            f"DATA: {src['published_date']}\n"
+            f"URL: {src['url']}\n"
+            f"CONTENUTO:\n{src['content'][:per_source_limit]}\n"
+        )
+
+        if total + len(block) > max_chars and chunks:
+            break
+
+        chunks.append(block)
+        total += len(block)
+
+    return "\n\n".join(chunks)
+
+
 # ============================================================
-# MULTI-PROVIDER AI ANALYSIS (GEMINI + GROQ + XAI)
+# AI ANALYSIS
 # ============================================================
 
-def call_openai_compatible(
-    base_url: str,
-    api_key: str,
-    model: str,
-    system_instruction: str,
-    prompt: str,
-) -> dict:
-    payload = json.dumps({
+def make_prompt(sources, platforms, days, extra_filter, max_chars=24000, per_source_limit=2000):
+    today = date.today()
+    start = today - timedelta(days=days)
+
+    system = f"""
+Sei un analista OSINT specializzato nei cataloghi streaming italiani.
+
+DATA ODIERNA: {today.isoformat()}
+PERIODO: {start.isoformat()} - {today.isoformat()}
+PIATTAFORME: {", ".join(platforms)}
+FILTRO: {extra_filter or "Nessuno"}
+
+OBIETTIVO:
+Identificare film realmente disponibili in streaming in Italia
+nel periodo indicato.
+
+ESCLUDI:
+- Serie TV e relativi episodi.
+- Trailer e annunci futuri oltre {today.isoformat()}.
+- Uscite cinematografiche non streaming.
+- Film disponibili soltanto all'estero.
+- Film non supportati dalle fonti.
+
+REGOLE:
+1. Utilizza esclusivamente le fonti fornite per dimostrare
+   titolo, piattaforma e data.
+2. Non confondere pubblicazione dell'articolo con uscita streaming.
+3. Non inventare date.
+4. Associa ogni film agli ID delle fonti pertinenti.
+5. Se manca il giorno esatto, lascia release_date_iso vuoto.
+6. Se la disponibilità italiana non è dimostrata,
+   availability_confirmed deve essere false.
+7. Non inventare URL IMDb.
+8. Se non hai elementi sufficienti, indica Da verificare.
+9. Restituisci soltanto JSON valido.
+
+FORMATO:
+{{
+ "coverage": "Sintesi della ricerca",
+ "movies": [
+  {{
+   "title": "",
+   "platform": "",
+   "release_date": "",
+   "release_date_iso": "",
+   "genre": "",
+   "director": "",
+   "cast": "",
+   "imdb_rating": "",
+   "imdb_url": "",
+   "description": "",
+   "plot": "",
+   "date_evidence": "",
+   "availability_evidence": "",
+   "availability_confirmed": false,
+   "source_ids": ["S001"]
+  }}
+ ]
+}}
+"""
+
+    context = build_sources_context(
+        sources,
+        max_chars=max_chars,
+        per_source_limit=per_source_limit,
+    )
+
+    prompt = (
+        "ANALIZZA LE SEGUENTI FONTI OSINT.\n\n"
+        + context
+        + "\n\nRestituisci esclusivamente il JSON richiesto."
+    )
+
+    return system, prompt
+
+
+def call_compatible(
+    base_url,
+    api_key,
+    model,
+    system,
+    prompt,
+):
+    payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": system_instruction},
+            {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.1,
-        "max_completion_tokens": 4096,
+        "max_tokens": 8192,
         "response_format": {"type": "json_object"},
-    }).encode("utf-8")
+    }
 
     req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/chat/completions",
-        data=payload,
+        base_url.rstrip("/") + "/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "CineRadar/6.0",
+            "User-Agent": f"CineRadar/{APP_VERSION}",
         },
         method="POST",
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=100) as response:
+            body = json.loads(
+                response.read().decode("utf-8")
+            )
+
     except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+        detail = exc.read().decode(
+            "utf-8",
+            errors="replace"
+        )[:500]
+
+        raise RuntimeError(
+            f"HTTP {exc.code}: {detail}"
+        ) from exc
 
     content = body["choices"][0]["message"]["content"]
+
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict)
+        )
+
     if not content:
-        raise ValueError("Risposta vuota dal provider.")
+        raise ValueError("Risposta AI vuota.")
+
     return extract_json(content)
 
 
-def analyze_sources(
-    client,
+def call_provider(
+    provider,
+    model,
+    system,
+    prompt,
+    gemini_client,
+    groq_key,
+    xai_key,
+):
+    last_exc = None
+    for attempt in range(2):
+        try:
+            if provider == "Gemini":
+                response = gemini_client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system,
+                        temperature=0.1,
+                        max_output_tokens=16384,
+                        response_mime_type="application/json",
+                    ),
+                )
+
+                if not response.text:
+                    raise ValueError("Gemini ha restituito una risposta vuota.")
+
+                return extract_json(response.text)
+
+            if provider == "Groq":
+                return call_compatible(
+                    "https://api.groq.com/openai/v1",
+                    groq_key,
+                    model,
+                    system,
+                    prompt,
+                )
+
+            if provider == "Grok":
+                return call_compatible(
+                    "https://api.x.ai/v1",
+                    xai_key,
+                    model,
+                    system,
+                    prompt,
+                )
+
+            raise ValueError("Provider non riconosciuto.")
+
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if attempt == 0 and any(code in msg for code in ("429", "503", "UNAVAILABLE")):
+                time.sleep(2.5)
+                continue
+            break
+
+    raise last_exc
+
+
+def analyze_parallel(
+    selected_providers,
     sources,
     platforms,
     days,
     extra_filter,
-    model_override=None,
-    groq_key="",
-    xai_key="",
+    gemini_client,
+    groq_key,
+    xai_key,
 ):
-    today = date.today()
-    start_date = today - timedelta(days=days)
-    source_text = build_sources_context(sources, max_chars=18000)
+    # Prepara due payload: compatto per Groq (limite 8k TPM free tier), esteso per Gemini/Grok
+    sys_full, prompt_full = make_prompt(
+        sources, platforms, days, extra_filter,
+        max_chars=28000, per_source_limit=2200,
+    )
+    sys_compact, prompt_compact = make_prompt(
+        sources, platforms, days, extra_filter,
+        max_chars=11500, per_source_limit=950,
+    )
 
-    system_instruction = f"""
-Sei un analista OSINT specializzato nei cataloghi streaming italiani.
-
-DATA ODIERNA: {today.isoformat()}
-INTERVALLO USCITE: dal {start_date.isoformat()} al {today.isoformat()}
-PIATTAFORME: {", ".join(platforms)}
-FILTRO: {extra_filter or "Nessuno"}
-
-OBIETTIVO:
-Individuare tutti i FILM effettivamente resi disponibili in Italia sulle piattaforme richieste nell'intervallo indicato.
-
-ESCLUDI:
-- Serie TV, stagioni, episodi, reality, show, trailer, annunci di uscite future oltre {today.isoformat()}.
-
-REGOLE:
-1. Titolo, piattaforma e data di uscita devono provenire dalle fonti fornite. Collega ogni film agli ID fonte pertinenti (es. ["S001"]).
-2. Non confondere data dell'articolo, uscita cinema o uscita estera con disponibilità streaming in Italia.
-3. Per genere, regista, cast, voto IMDb, descrizione e trama: usa prima i dettagli presenti nelle fonti; se l'articolo cita solo il titolo del film senza dettagli, completa pure questi campi usando la tua conoscenza verificata del film.
-4. Se l'URL IMDb non compare esplicitamente nelle fonti, lascia imdb_url come stringa vuota "".
-5. Se un film è chiaramente citato tra le novità del periodo ma manca il giorno esatto, riportalo comunque con confidence "Probabile" o "Da verificare".
-
-Restituisci SOLO JSON valido con questa struttura:
-{{
-  "coverage": "Descrizione della copertura della ricerca",
-  "movies": [
-    {{
-      "title": "Titolo",
-      "platform": "Netflix oppure Prime Video",
-      "release_date": "Data leggibile",
-      "release_date_iso": "AAAA-MM-GG oppure stringa vuota",
-      "release_type": "Streaming Italia / altro / non specificato",
-      "genre": "Genere",
-      "director": "Regista",
-      "cast": "Cast",
-      "imdb_rating": "Voto oppure Non indicato",
-      "imdb_url": "",
-      "description": "Descrizione sintetica del film",
-      "plot": "Trama completa del film",
-      "date_evidence": "Passaggio che dimostra la data",
-      "availability_evidence": "Passaggio che dimostra la disponibilità in Italia",
-      "availability_confirmed": false,
-      "source_ids": ["S001"],
-      "confidence": "Verificato / Probabile / Da verificare"
-    }}
-  ]
-}}
-"""
-
-    prompt = f"FONTI OSINT RACCOLTE:\n\n{source_text}\n\nEsegui l'analisi completa e restituisci solo il JSON."
-
-    candidates = []
-    if model_override:
-        candidates = [model_override]
-    else:
-        if client:
-            candidates.extend([f"gemini:{m}" for m in GEMINI_MODELS])
-        if groq_key:
-            candidates.extend([f"groq:{m}" for m in GROQ_MODELS])
-        if xai_key:
-            candidates.extend([f"xai:{m}" for m in XAI_MODELS])
-
+    results = []
     errors = []
 
-    for entry in candidates:
-        provider, model_name = entry.split(":", 1)
-        max_attempts = 2 if provider == "gemini" else 1
+    with ThreadPoolExecutor(
+        max_workers=min(3, len(selected_providers))
+    ) as executor:
+        futures = {}
+        for provider, model in selected_providers:
+            if provider == "Groq":
+                sys_msg, usr_msg = sys_compact, prompt_compact
+            else:
+                sys_msg, usr_msg = sys_full, prompt_full
 
-        for attempt in range(max_attempts):
+            futures[
+                executor.submit(
+                    call_provider,
+                    provider,
+                    model,
+                    sys_msg,
+                    usr_msg,
+                    gemini_client,
+                    groq_key,
+                    xai_key,
+                )
+            ] = (provider, model)
+
+        for future in as_completed(futures):
+            provider, model = futures[future]
+
             try:
-                if provider == "gemini":
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            temperature=0.1,
-                            max_output_tokens=16384,
-                            response_mime_type="application/json",
-                        ),
-                    )
-                    if not response.text:
-                        raise ValueError("Risposta Gemini vuota.")
-                    return extract_json(response.text), entry
-
-                elif provider == "groq":
-                    data = call_openai_compatible(
-                        "https://api.groq.com/openai/v1",
-                        groq_key,
-                        model_name,
-                        system_instruction,
-                        prompt,
-                    )
-                    return data, entry
-
-                elif provider == "xai":
-                    data = call_openai_compatible(
-                        "https://api.x.ai/v1",
-                        xai_key,
-                        model_name,
-                        system_instruction,
-                        prompt,
-                    )
-                    return data, entry
+                result = future.result()
+                results.append({
+                    "provider": provider,
+                    "model": model,
+                    "data": result,
+                })
 
             except Exception as exc:
-                msg = str(exc)[:300]
-                errors.append(f"{entry} (t{attempt + 1}): {msg}")
-                if (
-                    provider == "gemini"
-                    and attempt + 1 < max_attempts
-                    and ("503" in msg or "UNAVAILABLE" in msg or "429" in msg)
-                ):
-                    time.sleep(2.5)
-                else:
-                    break
+                errors.append(
+                    f"{provider}/{model}: {str(exc)[:400]}"
+                )
 
-    raise RuntimeError("Tutti i modelli hanno fallito:\n" + "\n".join(errors))
+    return results, errors
 
 
 # ============================================================
-# VALIDAZIONE RISULTATI
+# CONSENSUS ENGINE
 # ============================================================
 
-def validate_movies(raw_movies, sources, days):
+def consensus_movies(ai_results, sources, days, active_provider_count):
     today = date.today()
     first_day = today - timedelta(days=days)
-    valid_source_ids = {s["id"] for s in sources}
+    required_consensus = min(2, max(1, active_provider_count))
 
-    valid = []
-    seen = set()
+    source_map = {
+        src["id"]: src for src in sources
+    }
+
+    groups = []
+
+    for result in ai_results:
+        provider = result["provider"]
+
+        for movie in result["data"].get("movies", []):
+            if not isinstance(movie, dict):
+                continue
+
+            title = str(movie.get("title") or "").strip()
+            platform = normalize_platform(movie.get("platform"))
+
+            if not title or not platform:
+                continue
+
+            matched_group = None
+            for grp in groups:
+                if grp["platform"] == platform and titles_similar(grp["title"], title):
+                    matched_group = grp
+                    break
+
+            if matched_group is None:
+                matched_group = {
+                    "title": title,
+                    "platform": platform,
+                    "reports": [],
+                    "providers": set(),
+                    "source_ids": set(),
+                }
+                groups.append(matched_group)
+            elif len(title) < len(matched_group["title"]) and len(title) >= 4:
+                # Preferisci il titolo più pulito (senza sottotitoli ridondanti)
+                matched_group["title"] = title
+
+            matched_group["reports"].append(movie)
+            matched_group["providers"].add(provider)
+
+            ids = movie.get("source_ids") or []
+            if isinstance(ids, str):
+                ids = [ids]
+
+            for sid in ids:
+                if sid in source_map:
+                    matched_group["source_ids"].add(sid)
+
+    movies = []
     excluded = 0
 
-    for movie in raw_movies or []:
-        title = str(movie.get("title") or "").strip()
-        if not title:
-            continue
+    for item in groups:
+        reports = item["reports"]
+        providers = item["providers"]
 
-        platform = normalize_platform(movie.get("platform"))
-        if not platform:
-            continue
+        def best_value(field, default=""):
+            candidates = [
+                str(r.get(field)).strip()
+                for r in reports
+                if r.get(field) not in (None, "", "Non specificato", "Non indicato")
+            ]
+            if not candidates:
+                return default
+            return max(candidates, key=len)
 
-        dedup_key = (re.sub(r"\W+", "", title.lower()), platform.lower())
-        if dedup_key in seen:
-            continue
-        seen.add(dedup_key)
+        def best_date():
+            for r in reports:
+                d = (
+                    parse_release_date(r.get("release_date_iso"))
+                    or parse_release_date(r.get("release_date"))
+                )
+                if d:
+                    readable = str(r.get("release_date") or "").strip() or d.isoformat()
+                    return d, readable
+            readable_fallback = best_value("release_date", "Non specificata")
+            return None, readable_fallback
 
-        release_iso = str(movie.get("release_date_iso") or "").strip()
-        release_readable = str(movie.get("release_date") or "").strip()
-        release = parse_release_date(release_iso) or parse_release_date(release_readable)
+        release, readable_date = best_date()
 
-        if release and (release < first_day or release > today):
+        if release and not (first_day <= release <= today):
             excluded += 1
             continue
 
-        raw_ids = movie.get("source_ids") or []
-        if isinstance(raw_ids, str):
-            raw_ids = [raw_ids]
-        ids = [sid for sid in raw_ids if sid in valid_source_ids]
+        source_ids = sorted(item["source_ids"])
+        evidence_date = best_value("date_evidence")
+        evidence_availability = best_value("availability_evidence")
 
-        date_evidence = str(movie.get("date_evidence") or "").strip()
-        availability_evidence = str(movie.get("availability_evidence") or "").strip()
-        availability_confirmed = movie.get("availability_confirmed") is True
+        # Controllo documentale normalizzato su tutte le varianti di titolo estratte
+        candidate_titles = {
+            clean_for_match(item["title"]),
+            *(clean_for_match(r.get("title")) for r in reports if r.get("title")),
+        }
+        candidate_titles.discard("")
 
-        if release is not None and ids and date_evidence and availability_evidence and availability_confirmed:
+        title_supported = False
+        for sid in source_ids:
+            src = source_map[sid]
+            searchable = clean_for_match(
+                str(src.get("title", "")) + " " + str(src.get("content", ""))
+            )
+            if any(ct in searchable for ct in candidate_titles):
+                title_supported = True
+                break
+
+        availability_confirmed = any(
+            report.get("availability_confirmed") is True
+            for report in reports
+        )
+
+        if (
+            len(providers) >= required_consensus
+            and release is not None
+            and source_ids
+            and title_supported
+            and evidence_date
+            and evidence_availability
+            and availability_confirmed
+        ):
             status = "Verificato"
-        elif ids and (release or date_evidence):
+
+        elif (
+            source_ids
+            and title_supported
+            and (release or evidence_date)
+        ):
             status = "Probabile"
+
         else:
             status = "Da verificare"
 
-        imdb_url = str(movie.get("imdb_url") or "").strip()
-        if not valid_imdb_url(imdb_url):
-            imdb_url = ""
+        imdb_url = ""
+        for r in reports:
+            candidate_url = str(r.get("imdb_url") or "").strip()
+            if valid_imdb_url(candidate_url):
+                imdb_url = candidate_url
+                break
 
-        valid.append({
-            "title": title,
-            "platform": platform,
-            "release_date": release_readable or (release.isoformat() if release else "Non specificata"),
+        movies.append({
+            "title": item["title"],
+            "platform": item["platform"],
+            "release_date": readable_date,
             "release_date_iso": release.isoformat() if release else "",
             "status": status,
-            "genre": movie.get("genre") or "Non specificato",
-            "director": movie.get("director") or "Non specificato",
-            "cast": movie.get("cast") or "Non specificato",
-            "imdb_rating": movie.get("imdb_rating") or "Non indicato",
+            "providers": sorted(providers),
+            "provider_count": len(providers),
+            "genre": best_value("genre", "Non specificato"),
+            "director": best_value("director", "Non specificato"),
+            "cast": best_value("cast", "Non specificato"),
+            "imdb_rating": best_value("imdb_rating", "Non indicato"),
             "imdb_url": imdb_url,
-            "description": movie.get("description") or "",
-            "plot": movie.get("plot") or "",
-            "date_evidence": date_evidence,
-            "availability_evidence": availability_evidence,
-            "source_ids": ids,
+            "poster_url": "",
+            "description": best_value("description"),
+            "plot": best_value("plot"),
+            "date_evidence": evidence_date,
+            "availability_evidence": evidence_availability,
+            "source_ids": source_ids,
+            "is_new": False,
         })
 
-    order = {"Verificato": 0, "Probabile": 1, "Da verificare": 2}
-    valid.sort(key=lambda x: (order.get(x["status"], 3), x["title"].lower()))
-    return valid, excluded
+    order = {
+        "Verificato": 0,
+        "Probabile": 1,
+        "Da verificare": 2,
+    }
+
+    # Ordina per stato, poi per data ISO decrescente (più recenti prima), poi alfabetico
+    movies.sort(
+        key=lambda m: (
+            order[m["status"]],
+            -(int(m["release_date_iso"].replace("-", "")) if m["release_date_iso"] else 0),
+            m["title"].lower(),
+        )
+    )
+
+    return movies, excluded
 
 
 # ============================================================
-# UI COMPONENTS
+# SOURCE QUALITY
+# ============================================================
+
+def source_statistics(sources):
+    domains = {}
+
+    for src in sources:
+        domain = urlparse(src["url"]).netloc.lower()
+        domains[domain] = domains.get(domain, 0) + 1
+
+    return {
+        "domains": domains,
+        "unique_domains": len(domains),
+        "sources": len(sources),
+    }
+
+
+# ============================================================
+# MOVIE DISPLAY
 # ============================================================
 
 def render_movie(movie, sources, index):
-    platform_class = "cr-netflix" if movie["platform"] == "Netflix" else "cr-prime"
+    platform_class = (
+        "cr-netflix"
+        if movie["platform"] == "Netflix"
+        else "cr-prime"
+    )
+
     status_class = {
         "Verificato": "cr-confirmed",
         "Probabile": "cr-probable",
         "Da verificare": "cr-review",
-    }.get(movie["status"], "cr-review")
+    }[movie["status"]]
 
-    imdb_link = movie["imdb_url"] if movie["imdb_url"] else imdb_search(movie["title"])
-    imdb_label = "Scheda IMDb" if movie["imdb_url"] else "Cerca su IMDb"
+    new_badge = (
+        '<span class="cr-tag cr-new">NUOVO</span>'
+        if movie.get("is_new")
+        else ""
+    )
+
+    poster_html = (
+        f'<img class="cr-poster" src="{safe_text(movie["poster_url"])}" alt="Poster">'
+        if movie.get("poster_url")
+        else ""
+    )
 
     st.markdown(
         f"""
         <div class="cr-card">
-            <span class="cr-tag {platform_class}">{safe_text(movie['platform'].upper())}</span>
-            <span class="cr-tag {status_class}">{safe_text(movie['status'].upper())}</span>
-            <div class="cr-film-title">{index:02d} / {safe_text(movie['title'])}</div>
-            <div class="cr-meta">
-                USCITA: {safe_text(movie['release_date'])}
-                &nbsp; | &nbsp;
-                GENERE: {safe_text(movie['genre'])}
-                &nbsp; | &nbsp;
-                IMDb: {safe_text(movie['imdb_rating'])}
+            <div class="cr-card-flex">
+                {poster_html}
+                <div style="flex:1;">
+                    <span class="cr-tag {platform_class}">
+                        {safe_text(movie['platform'].upper())}
+                    </span>
+                    <span class="cr-tag {status_class}">
+                        {safe_text(movie['status'].upper())}
+                    </span>
+                    {new_badge}
+                    <div class="cr-film-title">
+                        {index:02d} / {safe_text(movie['title'])}
+                    </div>
+                    <div class="cr-meta">
+                        USCITA: {safe_text(movie['release_date'])}
+                        &nbsp; | &nbsp;
+                        GENERE: {safe_text(movie['genre'])}
+                        &nbsp; | &nbsp;
+                        IMDb: {safe_text(movie['imdb_rating'])}
+                        &nbsp; | &nbsp;
+                        MODELLI: {movie['provider_count']}
+                    </div>
+                    <div class="cr-description">
+                        {safe_text(movie['description'])}
+                    </div>
+                </div>
             </div>
-            <div class="cr-description">{safe_text(movie['description'])}</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.expander("DETTAGLI, TRAMA E PROVE"):
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**Regia**")
+    with st.expander("DETTAGLI E PROVE DOCUMENTALI"):
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.markdown("**Regista**")
             st.write(movie["director"])
-        with c2:
+
             st.markdown("**Cast**")
             st.write(movie["cast"])
 
-        st.markdown("**Trama**")
-        st.write(movie["plot"] or "Non disponibile nelle fonti.")
+        with col2:
+            st.markdown("**Modelli concordanti**")
+            st.write(", ".join(movie["providers"]))
 
-        st.markdown("**Evidenza della data**")
+            st.markdown("**Data ISO**")
+            st.write(movie["release_date_iso"] or "Non disponibile")
+
+        st.markdown("**Trama**")
+        st.write(movie["plot"] or "Non disponibile.")
+
+        st.markdown("**Evidenza data**")
         st.write(movie["date_evidence"] or "Non disponibile.")
 
-        st.markdown("**Evidenza della disponibilità italiana**")
-        st.write(movie["availability_evidence"] or "Non disponibile.")
+        st.markdown("**Evidenza disponibilità Italia**")
+        st.write(
+            movie["availability_evidence"] or "Non disponibile."
+        )
 
-        st.markdown(f"[{imdb_label}]({imdb_link})")
+        imdb = movie["imdb_url"] or imdb_search(movie["title"])
 
-        ids = set(movie.get("source_ids") or [])
-        movie_sources = [s for s in sources if s["id"] in ids]
+        label = (
+            "Apri scheda IMDb"
+            if movie["imdb_url"]
+            else "Cerca su IMDb"
+        )
+
+        st.markdown(f"[{label}]({imdb})")
+
         st.markdown("**Fonti associate**")
-        if movie_sources:
-            for src in movie_sources:
-                st.markdown(f"- [{src['id']} — {safe_text(src['title'])}]({src['url']})")
+
+        ids = set(movie["source_ids"])
+        associated = [
+            src for src in sources
+            if src["id"] in ids
+        ]
+
+        if associated:
+            for src in associated:
+                st.markdown(
+                    f"- [{src['id']} — "
+                    f"{safe_md_label(src['title'])}]({src['url']})"
+                )
         else:
-            st.warning("Nessuna fonte associata al film.")
+            st.warning("Nessuna fonte associata.")
 
 
 # ============================================================
-# INIT & SIDEBAR
+# INITIALIZATION
 # ============================================================
 
 if "scan_data" not in st.session_state:
     st.session_state.scan_data = None
 
-gemini_key = st.secrets.get("GEMINI_API_KEY", "").strip()
-tavily_key = st.secrets.get("TAVILY_API_KEY", "").strip()
-groq_key = st.secrets.get("GROQ_API_KEY", "").strip()
-xai_key = st.secrets.get("XAI_API_KEY", "").strip()
+try:
+    gemini_key = st.secrets.get("GEMINI_API_KEY", "").strip()
+    groq_key = st.secrets.get("GROQ_API_KEY", "").strip()
+    xai_key = st.secrets.get("XAI_API_KEY", "").strip()
+    tavily_key = st.secrets.get("TAVILY_API_KEY", "").strip()
+    tmdb_key = st.secrets.get("TMDB_API_KEY", "").strip()
 
-if not tavily_key or not (gemini_key or groq_key or xai_key):
-    st.error(
-        "Configura TAVILY_API_KEY e almeno una chiave tra "
-        "GEMINI_API_KEY, GROQ_API_KEY o XAI_API_KEY nei Secrets."
-    )
+except Exception:
+    gemini_key = ""
+    groq_key = ""
+    xai_key = ""
+    tavily_key = ""
+    tmdb_key = ""
+
+if not tavily_key:
+    st.error("Manca TAVILY_API_KEY nei Secrets.")
+    st.stop()
+
+if not any([gemini_key, groq_key, xai_key]):
+    st.error("Configura almeno una chiave AI nei Secrets.")
     st.stop()
 
 try:
-    gemini_client, tavily_client = init_clients(gemini_key, tavily_key)
+    init_database()
+    gemini_client, tavily_client = get_clients(
+        gemini_key,
+        tavily_key,
+    )
 except Exception as exc:
-    st.error(f"Errore inizializzazione client API: {exc}")
+    st.error(f"Inizializzazione fallita: {exc}")
     st.stop()
 
-available_models = []
-if gemini_key:
-    available_models.extend([f"gemini:{m}" for m in GEMINI_MODELS])
-if groq_key:
-    available_models.extend([f"groq:{m}" for m in GROQ_MODELS])
-if xai_key:
-    available_models.extend([f"xai:{m}" for m in XAI_MODELS])
+
+# ============================================================
+# SIDEBAR
+# ============================================================
 
 st.sidebar.markdown("## CINERADAR")
-st.sidebar.caption("STREAMING INTELLIGENCE / 6.0")
+st.sidebar.caption(f"INTELLIGENCE PRO / VERSION {APP_VERSION}")
 st.sidebar.divider()
 
-selected_platforms = st.sidebar.multiselect("PIATTAFORME", PLATFORMS, default=PLATFORMS)
-days_window = st.sidebar.slider("FINESTRA TEMPORALE", min_value=1, max_value=14, value=5)
-extra_filter = st.sidebar.text_input("FILTRO TEMATICO", placeholder="Thriller, azione, horror...")
-search_depth = st.sidebar.selectbox("PROFONDITÀ RICERCA", ["basic", "advanced"], index=1)
-max_results = st.sidebar.slider("RISULTATI PER RICERCA", min_value=5, max_value=20, value=12)
-model_override = st.sidebar.selectbox("MODELLO AI", ["Automatico"] + available_models)
+selected_platforms = st.sidebar.multiselect(
+    "PIATTAFORME",
+    PLATFORMS,
+    default=PLATFORMS,
+)
+
+days_window = st.sidebar.slider(
+    "FINESTRA TEMPORALE",
+    1,
+    30,
+    7,
+)
+
+extra_filter = st.sidebar.text_input(
+    "FILTRO TEMATICO",
+    placeholder="Thriller, azione, horror...",
+)
+
+search_depth = st.sidebar.selectbox(
+    "PROFONDITÀ RICERCA",
+    ["basic", "advanced"],
+    index=1,
+)
+
+max_results = st.sidebar.slider(
+    "RISULTATI PER RICERCA",
+    5,
+    20,
+    12,
+)
 
 st.sidebar.divider()
+st.sidebar.markdown("### MOTORI AI")
+
+selected_providers = []
+
+if gemini_key:
+    gemini_model = st.sidebar.selectbox(
+        "Gemini",
+        GEMINI_MODELS,
+        index=0,
+    )
+    if st.sidebar.checkbox("Attiva Gemini", value=True):
+        selected_providers.append(("Gemini", gemini_model))
+
+if groq_key:
+    groq_model = st.sidebar.selectbox(
+        "Groq",
+        GROQ_MODELS,
+        index=0,
+    )
+    if st.sidebar.checkbox("Attiva Groq", value=True):
+        selected_providers.append(("Groq", groq_model))
+
+if xai_key:
+    xai_model = st.sidebar.selectbox(
+        "Grok",
+        XAI_MODELS,
+        index=0,
+    )
+    if st.sidebar.checkbox("Attiva Grok", value=True):
+        selected_providers.append(("Grok", xai_model))
+
+st.sidebar.divider()
+
 scan_button = st.sidebar.button(
     "AVVIA SCANSIONE",
     type="primary",
     use_container_width=True,
-    disabled=not selected_platforms,
+    disabled=(
+        not selected_platforms
+        or not selected_providers
+    ),
 )
 
-if st.sidebar.button("RESET ARCHIVIO", use_container_width=True):
+if st.sidebar.button(
+    "RESET RISULTATI",
+    use_container_width=True,
+):
     st.session_state.scan_data = None
     st.rerun()
 
+tmdb_status = "TMDB Attivo" if tmdb_key else "TMDB Off"
+st.sidebar.caption(
+    f"Tavily OSINT / Multi-Agent AI / Consensus / {tmdb_status}"
+)
+
 
 # ============================================================
-# MAIN HEADER & EXECUTION
+# HEADER
 # ============================================================
 
-st.markdown("""
+st.markdown(f"""
 <div class="cr-header">
     <div class="cr-brand">CINERADAR / INTELLIGENCE UNIT</div>
-    <div class="cr-title">STREAMING RADAR<span style="color:#ef4056">.</span></div>
+    <div class="cr-title">
+        STREAMING RADAR<span style="color:#f0445c">.</span>
+    </div>
     <div class="cr-subtitle">
-        MONITORAGGIO USCITE CINEMATOGRAFICHE ITALIA
-        &nbsp; / &nbsp; NETFLIX + PRIME VIDEO
-        &nbsp; / &nbsp; OSINT ENGINE 6.0
+        ITALIAN STREAMING MONITORING
+        / NETFLIX + PRIME VIDEO
+        / MULTI-AGENT OSINT ENGINE {APP_VERSION}
     </div>
 </div>
 """, unsafe_allow_html=True)
 
-st.markdown('<div class="cr-mono">SYSTEM STATUS / READY / ITALY REGION</div>', unsafe_allow_html=True)
+st.markdown(
+    f'<div class="cr-mono">SYSTEM STATUS / ONLINE / ITALY REGION / {tmdb_status.upper()}</div>',
+    unsafe_allow_html=True,
+)
+
+
+# ============================================================
+# SCAN EXECUTION
+# ============================================================
 
 if scan_button:
     started = time.perf_counter()
-    with st.status("Inizializzazione motore OSINT...", expanded=True) as status:
-        st.write("01 / Ricerca fonti Tavily")
-        sources, errors = search_streaming(
-            tavily=tavily_client,
-            platforms=selected_platforms,
-            days=days_window,
-            extra_filter=extra_filter,
-            depth=search_depth,
-            max_results=max_results,
+
+    with st.status(
+        "Avvio motore Intelligence Pro...",
+        expanded=True,
+    ) as status:
+
+        st.write("01 / Raccolta fonti Tavily")
+
+        sources, search_errors = search_streaming(
+            tavily_client,
+            selected_platforms,
+            days_window,
+            extra_filter,
+            search_depth,
+            max_results,
         )
-        st.write(f"Fonti uniche raccolte: {len(sources)}")
-        for err in errors:
-            st.warning(err)
+
+        st.write(f"Fonti uniche: {len(sources)}")
+
+        for error in search_errors:
+            st.warning(error)
 
         if not sources:
-            status.update(label="Nessuna fonte recuperata", state="error")
-            st.error("Tavily non ha restituito fonti. Controlla la chiave API o modifica i filtri.")
-        else:
-            st.write("02 / Analisi documentale AI")
-            try:
-                chosen_model = None if model_override == "Automatico" else model_override
-                result, used_model = analyze_sources(
-                    client=gemini_client,
-                    sources=sources,
-                    platforms=selected_platforms,
-                    days=days_window,
-                    extra_filter=extra_filter,
-                    model_override=chosen_model,
-                    groq_key=groq_key,
-                    xai_key=xai_key,
-                )
-                st.write("03 / Validazione date e deduplicazione")
-                movies, excluded = validate_movies(result.get("movies", []), sources, days_window)
-                elapsed = round(time.perf_counter() - started, 2)
+            status.update(
+                label="Ricerca senza risultati",
+                state="error",
+            )
+            st.error(
+                "Nessuna fonte recuperata. "
+                "Controlla Tavily o modifica i parametri."
+            )
 
-                st.session_state.scan_data = {
-                    "timestamp": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
-                    "model": used_model,
+        else:
+            st.write(
+                "02 / Analisi parallela: "
+                + ", ".join(p for p, _ in selected_providers)
+            )
+
+            ai_results, ai_errors = analyze_parallel(
+                selected_providers,
+                sources,
+                selected_platforms,
+                days_window,
+                extra_filter,
+                gemini_client,
+                groq_key,
+                xai_key,
+            )
+
+            for error in ai_errors:
+                st.warning(error)
+
+            if not ai_results:
+                status.update(
+                    label="Tutti i modelli hanno fallito",
+                    state="error",
+                )
+                st.error("\n".join(ai_errors))
+
+            else:
+                st.write("03 / Consensus engine & deduplicazione")
+
+                movies, excluded = consensus_movies(
+                    ai_results,
+                    sources,
+                    days_window,
+                    len(ai_results),
+                )
+
+                if tmdb_key and movies:
+                    st.write("04 / Arricchimento metadati TMDB")
+                    movies = enrich_movies_with_tmdb(movies, tmdb_key)
+
+                movies = tag_and_update_seen_movies(movies)
+
+                elapsed = round(
+                    time.perf_counter() - started,
+                    2,
+                )
+
+                used_models = ", ".join(
+                    f"{r['provider']}:{r['model']}"
+                    for r in ai_results
+                )
+
+                data = {
+                    "timestamp": datetime.now().strftime(
+                        "%d/%m/%Y %H:%M:%S"
+                    ),
+                    "model": used_models,
                     "days": days_window,
                     "platforms": selected_platforms,
-                    "coverage": result.get("coverage", ""),
+                    "coverage": "; ".join(
+                        str(r["data"].get("coverage", ""))
+                        for r in ai_results
+                        if r["data"].get("coverage")
+                    ),
                     "movies": movies,
                     "sources": sources,
                     "excluded": excluded,
                     "elapsed": elapsed,
-                    "errors": errors,
+                    "errors": search_errors + ai_errors,
+                    "ai_results": [
+                        {
+                            "provider": r["provider"],
+                            "model": r["model"],
+                            "movie_count": len(
+                                r["data"].get("movies", [])
+                            ),
+                        }
+                        for r in ai_results
+                    ],
                 }
-                status.update(label=f"Scansione completata in {elapsed:.1f} secondi", state="complete")
-            except Exception as exc:
-                status.update(label="Errore durante l'analisi", state="error")
-                st.error(str(exc))
+
+                try:
+                    save_scan(data)
+                    st.session_state.scan_data = data
+
+                    status.update(
+                        label=(
+                            f"Scansione completata "
+                            f"in {elapsed} secondi"
+                        ),
+                        state="complete",
+                    )
+
+                except Exception as exc:
+                    st.error(
+                        f"Risultati elaborati ma archivio non aggiornato: {exc}"
+                    )
+                    st.session_state.scan_data = data
 
 
 # ============================================================
-# RESULTS DASHBOARD
+# DASHBOARD
 # ============================================================
 
 data = st.session_state.scan_data
 
 if data:
+
     movies = data["movies"]
     sources = data["sources"]
 
-    verified = sum(1 for m in movies if m["status"] == "Verificato")
-    probable = sum(1 for m in movies if m["status"] == "Probabile")
-    review = sum(1 for m in movies if m["status"] == "Da verificare")
-    netflix = sum(1 for m in movies if m["platform"] == "Netflix")
-    prime = sum(1 for m in movies if m["platform"] == "Prime Video")
+    verified = sum(
+        m["status"] == "Verificato"
+        for m in movies
+    )
 
-    st.markdown("---")
+    probable = sum(
+        m["status"] == "Probabile"
+        for m in movies
+    )
+
+    review = sum(
+        m["status"] == "Da verificare"
+        for m in movies
+    )
+
+    netflix = sum(
+        m["platform"] == "Netflix"
+        for m in movies
+    )
+
+    prime = sum(
+        m["platform"] == "Prime Video"
+        for m in movies
+    )
+
+    new_count = sum(
+        bool(m.get("is_new"))
+        for m in movies
+    )
+
+    st.divider()
     st.markdown("### INTELLIGENCE OVERVIEW")
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("FILM INDIVIDUATI", len(movies))
-    c2.metric("VERIFICATI", verified)
-    c3.metric("PROBABILI", probable)
-    c4.metric("NETFLIX", netflix)
-    c5.metric("PRIME VIDEO", prime)
 
-    st.markdown("### COPERTURA SCANSIONE")
-    a, b, c = st.columns(3)
-    a.metric("Fonti analizzate", len(sources))
-    b.metric("Film esclusi per data", data["excluded"])
-    c.metric("Da verificare", review)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+
+    c1.metric("FILM INDIVIDUATI", len(movies))
+    c2.metric("NUOVI", new_count)
+    c3.metric("VERIFICATI", verified)
+    c4.metric("PROBABILI", probable)
+    c5.metric("NETFLIX", netflix)
+    c6.metric("PRIME VIDEO", prime)
+
+    st.markdown("### SCAN METRICS")
+
+    a, b, c, d = st.columns(4)
+
+    a.metric("FONTI", len(sources))
+    b.metric("ESCLUSI", data["excluded"])
+    c.metric("DA VERIFICARE", review)
+    d.metric("TEMPO", f"{data['elapsed']} s")
 
     if data["coverage"]:
         st.info(data["coverage"])
@@ -975,119 +1890,324 @@ if data:
         f"""
         <div class="cr-mono">
         LAST SCAN: {safe_text(data['timestamp'])}
-        &nbsp; / &nbsp;
-        MODEL: {safe_text(data['model'])}
-        &nbsp; / &nbsp;
-        EXECUTION: {data['elapsed']} SEC
+        / MODEL: {safe_text(data['model'])}
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    tab_movies, tab_table, tab_sources, tab_export = st.tabs([
+    tab_movies, tab_table, tab_sources, tab_history, tab_export = st.tabs([
         "FILM DATABASE",
         "DATA TABLE",
         "SOURCE INTELLIGENCE",
+        "ARCHIVIO STORICO",
         "EXPORT CENTER",
     ])
 
+    # --------------------------------------------------------
+    # FILM DATABASE
+    # --------------------------------------------------------
+
     with tab_movies:
-        f1, f2 = st.columns(2)
+
+        f1, f2, f3, f4 = st.columns([1, 1, 1.4, 0.8])
+
         with f1:
-            platform_filter = st.selectbox("Piattaforma", ["Tutte"] + PLATFORMS, key="movie_platform_filter")
+            platform_filter = st.selectbox(
+                "Piattaforma",
+                ["Tutte"] + PLATFORMS,
+            )
+
         with f2:
             status_filter = st.selectbox(
                 "Attendibilità",
-                ["Tutte", "Verificato", "Probabile", "Da verificare"],
-                key="movie_status_filter",
+                [
+                    "Tutte",
+                    "Verificato",
+                    "Probabile",
+                    "Da verificare",
+                ],
             )
 
-        filtered = movies
-        if platform_filter != "Tutte":
-            filtered = [m for m in filtered if m["platform"] == platform_filter]
-        if status_filter != "Tutte":
-            filtered = [m for m in filtered if m["status"] == status_filter]
+        with f3:
+            search_text = st.text_input(
+                "Cerca film",
+                placeholder="Titolo, genere, regista...",
+            )
 
-        st.caption(f"{len(filtered)} film visualizzati su {len(movies)}")
+        with f4:
+            st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            only_new = st.checkbox("Solo nuovi")
+
+        filtered = movies
+
+        if platform_filter != "Tutte":
+            filtered = [
+                m for m in filtered
+                if m["platform"] == platform_filter
+            ]
+
+        if status_filter != "Tutte":
+            filtered = [
+                m for m in filtered
+                if m["status"] == status_filter
+            ]
+
+        if only_new:
+            filtered = [
+                m for m in filtered
+                if m.get("is_new")
+            ]
+
+        if search_text:
+            term = search_text.lower()
+
+            filtered = [
+                m for m in filtered
+                if term in (
+                    m["title"] + " "
+                    + str(m["genre"]) + " "
+                    + str(m["director"])
+                ).lower()
+            ]
+
+        st.caption(
+            f"{len(filtered)} film visualizzati su {len(movies)}"
+        )
+
         if not filtered:
             st.warning("Nessun film corrisponde ai filtri.")
 
-        for idx, movie in enumerate(filtered, start=1):
-            render_movie(movie, sources, idx)
+        for index, movie in enumerate(filtered, 1):
+            render_movie(movie, sources, index)
+
+    # --------------------------------------------------------
+    # DATA TABLE
+    # --------------------------------------------------------
 
     with tab_table:
+
         if movies:
             df = pd.DataFrame(movies)
-            columns = ["title", "platform", "release_date", "status", "genre", "director", "imdb_rating"]
-            st.dataframe(df[columns], use_container_width=True, hide_index=True)
+
+            columns = [
+                "title",
+                "platform",
+                "release_date",
+                "status",
+                "is_new",
+                "genre",
+                "director",
+                "imdb_rating",
+                "provider_count",
+            ]
+
+            st.dataframe(
+                df[columns],
+                use_container_width=True,
+                hide_index=True,
+            )
         else:
-            st.info("Nessun film da mostrare.")
+            st.info("Nessun film individuato.")
+
+    # --------------------------------------------------------
+    # SOURCES
+    # --------------------------------------------------------
 
     with tab_sources:
-        st.markdown("### FONTI RACCOLTE DA TAVILY")
+
+        st.markdown("### FONTI OSINT")
+
+        stats = source_statistics(sources)
+
+        x, y = st.columns(2)
+        x.metric("Fonti uniche", stats["sources"])
+        y.metric("Domini distinti", stats["unique_domains"])
+
         for src in sources:
-            with st.expander(f"{src['id']} — {src['title']}"):
-                st.write(f"**Piattaforma ricercata:** {src['platform_hint']}")
-                st.write(f"**Pubblicazione:** {src['published_date'] or 'N/D'}")
-                st.write(f"**Rilevanza Tavily:** {src['score']}")
-                st.markdown(f"[APRI FONTE ORIGINALE]({src['url']})")
-                st.write((src["content"] or "")[:2500])
+
+            with st.expander(
+                f"{src['id']} — {safe_md_label(src['title'])}"
+            ):
+                st.write(
+                    "**Piattaforma ricercata:**",
+                    src["platform_hint"],
+                )
+
+                st.write(
+                    "**Pubblicazione:**",
+                    src["published_date"] or "N/D",
+                )
+
+                st.write(
+                    "**Rilevanza Tavily:**",
+                    src["score"],
+                )
+
+                st.markdown(
+                    f"[APRI FONTE ORIGINALE]({src['url']})"
+                )
+
+                st.write(
+                    (src["content"] or "")[:3000]
+                )
+
+        st.markdown("### DOMINI RACCOLTI")
+
+        domain_df = pd.DataFrame(
+            [
+                {"Dominio": domain, "Fonti": count}
+                for domain, count in stats["domains"].items()
+            ]
+        )
+
+        if not domain_df.empty:
+            st.dataframe(
+                domain_df,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    # --------------------------------------------------------
+    # HISTORY
+    # --------------------------------------------------------
+
+    with tab_history:
+
+        st.markdown("### ARCHIVIO DELLE SCANSIONI")
+
+        history = get_history()
+
+        if history:
+            history_df = pd.DataFrame(history)
+
+            st.dataframe(
+                history_df,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            scan_options = {
+                f"ID {row['id']} | {row['timestamp']} | "
+                f"{row['movie_count']} film": row["id"]
+                for row in history
+            }
+
+            selected_scan = st.selectbox(
+                "Carica una scansione precedente",
+                list(scan_options.keys()),
+            )
+
+            if st.button("CARICA SCANSIONE"):
+                previous = get_scan(
+                    scan_options[selected_scan]
+                )
+
+                if previous:
+                    st.session_state.scan_data = previous
+                    st.rerun()
+
+            if st.button(
+                "CANCELLA INTERO ARCHIVIO",
+                type="secondary",
+            ):
+                delete_history()
+                st.success("Archivio cancellato.")
+                st.rerun()
+
+        else:
+            st.info("Non sono ancora presenti scansioni archiviate.")
+
+    # --------------------------------------------------------
+    # EXPORT
+    # --------------------------------------------------------
 
     with tab_export:
+
         st.markdown("### EXPORT CENTER")
+
         export_payload = {
-            "application": "CineRadar 6.0",
-            "timestamp": data["timestamp"],
-            "model": data["model"],
-            "days": data["days"],
-            "coverage": data["coverage"],
-            "movies": movies,
-            "sources": sources,
-            "excluded": data["excluded"],
+            "application": "CineRadar",
+            "version": APP_VERSION,
+            **data,
         }
-        json_data = json.dumps(export_payload, ensure_ascii=False, indent=2)
-        table_cols = ["title", "platform", "release_date", "status", "genre", "director", "imdb_rating"]
-        csv_df = pd.DataFrame(movies, columns=table_cols) if movies else pd.DataFrame(columns=table_cols)
-        csv_data = csv_df.to_csv(index=False).encode("utf-8-sig")
+
+        json_data = json.dumps(
+            export_payload,
+            ensure_ascii=False,
+            indent=2,
+        )
+
+        columns = [
+            "title",
+            "platform",
+            "release_date",
+            "status",
+            "is_new",
+            "genre",
+            "director",
+            "imdb_rating",
+            "provider_count",
+        ]
+
+        csv_df = (
+            pd.DataFrame(movies)[columns]
+            if movies
+            else pd.DataFrame(columns=columns)
+        )
+
+        csv_data = csv_df.to_csv(
+            index=False
+        ).encode("utf-8-sig")
 
         c1, c2 = st.columns(2)
+
         with c1:
             st.download_button(
                 "SCARICA REPORT JSON",
                 data=json_data,
-                file_name="CineRadar_6_report.json",
+                file_name="CineRadar_7_1_report.json",
                 mime="application/json",
                 use_container_width=True,
             )
+
         with c2:
             st.download_button(
                 "SCARICA DATABASE CSV",
                 data=csv_data,
-                file_name="CineRadar_6_movies.csv",
+                file_name="CineRadar_7_1_movies.csv",
                 mime="text/csv",
                 use_container_width=True,
             )
 
 else:
-    st.markdown("---")
+
+    st.divider()
     st.markdown("### RADAR IN ATTESA DI SCANSIONE")
+
     c1, c2, c3 = st.columns(3)
 
     with c1:
         st.markdown("""
         <div class="cr-card">
             <div class="cr-brand">01 / DISCOVERY</div>
-            <div class="cr-film-title">Tavily Search</div>
-            <div class="cr-description">Ricerca di notizie, pagine di catalogo e fonti streaming italiane.</div>
+            <div class="cr-film-title">Tavily OSINT</div>
+            <div class="cr-description">
+                Raccolta parallela di fonti, cataloghi e notizie
+                sullo streaming italiano.
+            </div>
         </div>
         """, unsafe_allow_html=True)
 
     with c2:
         st.markdown("""
         <div class="cr-card">
-            <div class="cr-brand">02 / ANALYSIS</div>
-            <div class="cr-film-title">Multi-Model AI</div>
-            <div class="cr-description">Estrazione titoli, date, trame e prove tramite Gemini o Groq.</div>
+            <div class="cr-brand">02 / MULTI-AGENT</div>
+            <div class="cr-film-title">AI Intelligence</div>
+            <div class="cr-description">
+                Analisi parallela Gemini, Groq e Grok con budget
+                token ottimizzato per ciascun modello.
+            </div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1095,20 +2215,33 @@ else:
         st.markdown("""
         <div class="cr-card">
             <div class="cr-brand">03 / VALIDATION</div>
-            <div class="cr-film-title">Date Control</div>
-            <div class="cr-description">Controllo temporale, deduplicazione e classificazione dei risultati.</div>
+            <div class="cr-film-title">Consensus + TMDB</div>
+            <div class="cr-description">
+                Fuzzy matching, controllo date, metadati TMDB
+                in cache e tracciamento titoli nuovi.
+            </div>
         </div>
         """, unsafe_allow_html=True)
 
-    st.info("Configura i parametri nella barra laterale e avvia la scansione.")
+    st.info(
+        "Configura i motori AI nella barra laterale "
+        "e avvia la scansione."
+    )
 
-st.markdown("""
+
+# ============================================================
+# FOOTER
+# ============================================================
+
+st.markdown(f"""
 <div class="cr-footer">
-    CINERADAR 6.0 // STREAMING INTELLIGENCE TERMINAL
+    CINERADAR {APP_VERSION} // INTELLIGENCE PRO
     <br>
-    OSINT DATA COLLECTION / MULTI-PROVIDER AI / TAVILY SEARCH
+    TAVILY OSINT / MULTI-AGENT AI / CONSENSUS ENGINE / TMDB CACHE
     <br>
-    DATA SOURCES ARE SUBJECT TO AVAILABILITY AND COVERAGE.
-    RESULTS REQUIRE SOURCE-LEVEL VERIFICATION.
+    STREAMING ITALIA / SQLITE ARCHIVE / DATA VALIDATION
+    <br>
+    SOURCE AVAILABILITY AND MODEL OUTPUTS REQUIRE
+    INDEPENDENT DOCUMENTARY VERIFICATION.
 </div>
 """, unsafe_allow_html=True)

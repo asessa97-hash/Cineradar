@@ -1,4 +1,5 @@
 import os
+import time
 import html
 import textwrap
 import re
@@ -327,15 +328,10 @@ def prioritize_date_lines(raw_text: str, max_chars: int = 4500) -> str:
     combined = "\n".join(high_prio + ["---"] + normal)
     return combined[:max_chars]
 
-def search_streaming_sources(platforms: list, days_window: int = 14) -> tuple[str, int, list]:
-    if not TAVILY_API_KEY:
-        raise ValueError("TAVILY_API_KEY mancante nei Secrets.")
-
-    client = TavilyClient(api_key=TAVILY_API_KEY)
+def _build_streaming_queries(platforms: list) -> list[str]:
     now = datetime.now()
     mese_corrente = MESI_IT[now.month]
     anno_corrente = now.year
-
     queries = []
     if "Netflix" in platforms:
         queries.extend([
@@ -347,17 +343,31 @@ def search_streaming_sources(platforms: list, days_window: int = 14) -> tuple[st
             f"uscite Prime Video Italia {mese_corrente} {anno_corrente} calendario film serie tv",
             f"nuovi arrivi Prime Video {mese_corrente} {anno_corrente} movieplayer comingsoon",
         ])
+    return queries
 
+
+def _is_low_value_title(title: str) -> bool:
+    t = (title or "").lower()
+    return any(bad in t for bad in ["migliori film", "da vedere assolutamente", "classifica", "top 10"])
+
+
+def search_tavily_sources(platforms: list, search_depth: str = "basic") -> tuple[str, int, list, bool]:
+    if not TAVILY_API_KEY:
+        return "", 0, ["⚠️ TAVILY_API_KEY non configurata: passo al fallback DuckDuckGo + Jina."], False
+
+    client = TavilyClient(api_key=TAVILY_API_KEY)
+    queries = _build_streaming_queries(platforms)
     collected_blocks = []
     seen_urls = set()
     debug_sources = []
+    had_quota_or_api_error = False
 
     for q in queries:
         try:
             resp = client.search(
                 query=q,
-                search_depth="advanced",
-                max_results=6,
+                search_depth=search_depth,
+                max_results=5,
             )
             results_list = resp.get("results", [])
             if not results_list:
@@ -367,19 +377,120 @@ def search_streaming_sources(platforms: list, days_window: int = 14) -> tuple[st
                 if not url or url in seen_urls:
                     continue
                 title = res.get("title", "N/D")
-                title_lower = title.lower()
-                if any(bad in title_lower for bad in ["migliori film", "da vedere assolutamente", "classifica", "top 10"]):
+                if _is_low_value_title(title):
                     continue
                 seen_urls.add(url)
                 cleaned_content = prioritize_date_lines(res.get("content", ""), max_chars=4500)
-                debug_sources.append(f"✅ {title} ({len(cleaned_content)} car.) - {url}")
+                debug_sources.append(f"✅ [Tavily] {title} ({len(cleaned_content)} car.) - {url}")
                 if cleaned_content:
                     collected_blocks.append(f"FONTE: {title} ({url})\n{cleaned_content}")
         except Exception as e:
-            debug_sources.append(f"❌ Errore Tavily '{q}': {e}")
+            err_str = str(e)
+            debug_sources.append(f"❌ Errore Tavily '{q}': {err_str}")
+            if any(tok in err_str.lower() for tok in ["429", "quota", "credit", "limit", "unauthorized", "401", "403"]):
+                had_quota_or_api_error = True
+
+    full_corpus = "\n\n==============================\n\n".join(collected_blocks)
+    return full_corpus, len(seen_urls), debug_sources, had_quota_or_api_error
+
+
+def _fetch_jina_markdown(url: str, max_chars: int = 4500) -> str:
+    try:
+        jina_url = f"https://r.jina.ai/{url}"
+        r = requests.get(
+            jina_url,
+            headers={"User-Agent": "CineRadar/8.4", "Accept": "text/plain"},
+            timeout=15,
+        )
+        if r.status_code == 200 and r.text:
+            return prioritize_date_lines(r.text, max_chars=max_chars)
+    except Exception:
+        pass
+    return ""
+
+
+def _ddg_text_search(query: str, max_results: int = 5) -> list[dict]:
+    try:
+        from ddgs import DDGS  # type: ignore
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, region="it-it", max_results=max_results)) or []
+    except ImportError:
+        pass
+    try:
+        from duckduckgo_search import DDGS  # type: ignore
+        with DDGS() as ddgs:
+            return list(ddgs.text(query, region="it-it", max_results=max_results)) or []
+    except ImportError:
+        raise ImportError("Installa 'ddgs' (o 'duckduckgo-search') per abilitare il fallback DuckDuckGo.")
+
+
+def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
+    queries = _build_streaming_queries(platforms)
+    collected_blocks = []
+    seen_urls = set()
+    debug_sources = []
+
+    for idx, q in enumerate(queries):
+        if idx > 0:
+            time.sleep(0.8)
+        try:
+            results_list = _ddg_text_search(q, max_results=5)
+            if not results_list:
+                debug_sources.append(f"⚠️ Nessun risultato DuckDuckGo per: '{q}'")
+                continue
+            fetched_for_query = 0
+            for res in results_list:
+                url = res.get("href") or res.get("link") or ""
+                if not url or url in seen_urls:
+                    continue
+                title = res.get("title", "N/D")
+                if _is_low_value_title(title):
+                    continue
+                seen_urls.add(url)
+                snippet = res.get("body") or res.get("snippet") or ""
+                md_text = ""
+                if fetched_for_query < 3:
+                    md_text = _fetch_jina_markdown(url, max_chars=4500)
+                    fetched_for_query += 1
+                body_text = md_text or prioritize_date_lines(snippet, max_chars=2500)
+                src_tag = "DDG+Jina" if md_text else "DDG-snippet"
+                debug_sources.append(f"✅ [{src_tag}] {title} ({len(body_text)} car.) - {url}")
+                if body_text:
+                    collected_blocks.append(f"FONTE: {title} ({url})\n{body_text}")
+        except Exception as e:
+            debug_sources.append(f"❌ Errore DuckDuckGo '{q}': {e}")
 
     full_corpus = "\n\n==============================\n\n".join(collected_blocks)
     return full_corpus, len(seen_urls), debug_sources
+
+
+def search_streaming_sources(
+    platforms: list,
+    days_window: int = 14,
+    prefer_fallback: bool = False,
+    tavily_depth: str = "basic",
+) -> tuple[str, int, list, str]:
+    debug_sources = []
+    if prefer_fallback:
+        debug_sources.append("ℹ️ Modalità risparmio crediti attiva: uso DuckDuckGo + Jina Reader.")
+        corpus, n_sources, ddg_logs = search_duckduckgo_jina_sources(platforms)
+        return corpus, n_sources, debug_sources + ddg_logs, "DuckDuckGo + Jina"
+
+    corpus, n_sources, tavily_logs, had_err = search_tavily_sources(platforms, search_depth=tavily_depth)
+    debug_sources.extend(tavily_logs)
+
+    if not corpus.strip() or had_err:
+        debug_sources.append("🔄 Attivazione fallback automatico DuckDuckGo + Jina Reader...")
+        fb_corpus, fb_sources, ddg_logs = search_duckduckgo_jina_sources(platforms)
+        debug_sources.extend(ddg_logs)
+        if fb_corpus.strip():
+            merged_corpus = "\n\n==============================\n\n".join(
+                [b for b in [corpus.strip(), fb_corpus.strip()] if b]
+            )
+            return merged_corpus, n_sources + fb_sources, debug_sources, "Tavily + DuckDuckGo/Jina"
+        return corpus, n_sources, debug_sources, "Tavily (fallback vuoto)"
+
+    return corpus, n_sources, debug_sources, "Tavily"
 
 # ==============================================================================
 # 2. MULTI-AGENT AI EXTRACTION (GEMINI + GROQ + GROK xAI ATTIVI 2026)
@@ -729,7 +840,7 @@ with st.expander("⚙️ Parametri Scansione", expanded=True):
             format_func=lambda d: f"Ultimi {d} giorni",
         )
 
-    col3, col4 = st.columns(2)
+    col3, col4, col5 = st.columns(3)
     with col3:
         strict_anti_recycle = st.toggle(
             "Filtro Anti-Riciclo TMDB (blocca vecchi film SEO)",
@@ -738,6 +849,11 @@ with st.expander("⚙️ Parametri Scansione", expanded=True):
     with col4:
         only_high_conf = st.toggle(
             "Mostra solo attendibilità Alta",
+            value=False,
+        )
+    with col5:
+        use_ddg_fallback = st.toggle(
+            "Risparmia crediti Tavily (usa DDG + Jina)",
             value=False,
         )
 
@@ -752,13 +868,19 @@ if "last_results" not in st.session_state:
 if run_btn:
     if not selected_platforms:
         st.warning("Seleziona almeno una piattaforma.")
-    elif not TAVILY_API_KEY:
-        st.error("Configura TAVILY_API_KEY nei Secrets di Streamlit Cloud.")
-    else:
+    elif not TAVILY_API_KEY and not use_ddg_fallback:
+        st.info("TAVILY_API_KEY non impostata: avvio diretto su fallback DuckDuckGo + Jina Reader.")
+    if selected_platforms:
         seen_before = load_seen_keys()
+        effective_fallback = use_ddg_fallback or (not TAVILY_API_KEY)
         with st.status("Esecuzione scansione in corso...", expanded=True) as status:
-            st.write("🔍 Interrogazione calendari editoriali italiani via Tavily...")
-            corpus, n_sources, debug_sources = search_streaming_sources(selected_platforms, days_window)
+            st.write("🔍 Interrogazione calendari editoriali italiani (Tavily + fallback DDG/Jina)...")
+            corpus, n_sources, debug_sources, engine_used = search_streaming_sources(
+                selected_platforms,
+                days_window,
+                prefer_fallback=effective_fallback,
+                tavily_depth="basic",
+            )
 
             st.write(f"🧠 Analisi parallela Multi-Agente su {n_sources} fonti selezionate...")
             agent_outputs, agent_statuses = run_parallel_agents(corpus, selected_platforms)
@@ -785,6 +907,7 @@ if run_btn:
                 "filtered_old": filtered_old,
                 "sources": n_sources,
                 "agents": agent_counts,
+                "search_engine": engine_used,
             }
             status.update(label="Scansione completata!", state="complete", expanded=False)
 
@@ -799,8 +922,10 @@ if stats:
     m4.metric("Fonti Analizzate", stats.get("sources", 0))
 
     ag = stats.get("agents", {})
+    eng_label = stats.get("search_engine", "Tavily")
     if ag:
         st.caption(
+            f"Motore ricerca: **{eng_label}** • "
             f"Estrazioni per modello: Gemini ({ag.get('Gemini', 0)}) • "
             f"Groq ({ag.get('Groq', 0)}) • Grok ({ag.get('Grok', 0)})"
         )

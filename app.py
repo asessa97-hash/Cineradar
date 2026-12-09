@@ -414,6 +414,7 @@ def _fetch_jina_markdown(url: str, max_chars: int = 6500) -> str:
 BLOCKED_DOMAINS = (
     "foxnews.com", "fox.com", "eporner.com", "pornhub.com", "xvideos.com", "xnxx.com",
     "redtube.com", "youporn.com", "tiktok.com", "instagram.com", "facebook.com",
+    "reddit.com", "foodnetwork.com", "musicletter.it",
     "dictionary.reverso.net", "reverso.net", "treccani.it", "wordreference.com",
     "wikipedia.org", "corriere.it", "repubblica.it", "ansa.it", "gazzetta.it",
 )
@@ -542,7 +543,9 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
                     continue
                 title = res.get("title", "N/D")
                 snippet = res.get("body") or res.get("snippet") or ""
-                if _is_low_value_title(title) or _is_blocked_or_irrelevant_source(url, title, snippet, plat_name):
+                pre_txt = f"{url} {title} {snippet}".lower()
+                has_it_media_word = any(w in pre_txt for w in ("netflix", "prime video", "amazon prime", "film", "serie tv", "stagione", "streaming", "uscita"))
+                if _is_low_value_title(title) or not has_it_media_word or _is_blocked_or_irrelevant_source(url, title, snippet, plat_name):
                     debug_sources.append(f"🚫 Scartata: {title} - {url}")
                     continue
                 md_text = ""
@@ -575,7 +578,14 @@ def search_streaming_sources(
     if prefer_fallback:
         debug_sources.append("ℹ️ Modalità risparmio crediti attiva: uso DuckDuckGo + Jina Reader.")
         corpus, n_sources, ddg_logs = search_duckduckgo_jina_sources(platforms)
-        return corpus, n_sources, debug_sources + ddg_logs, "DuckDuckGo + Jina"
+        debug_sources.extend(ddg_logs)
+        if not corpus.strip():
+            debug_sources.append("🔄 DDG/Jina senza risultati: attivo fallback TMDB Discover Italia...")
+            tmdb_corpus, tmdb_cnt, tmdb_logs = search_tmdb_streaming_fallback(platforms, days_window)
+            debug_sources.extend(tmdb_logs)
+            if tmdb_corpus.strip():
+                return tmdb_corpus, n_sources + tmdb_cnt, debug_sources, "DDG/Jina + TMDB Discover"
+        return corpus, n_sources, debug_sources, "DuckDuckGo + Jina"
 
     corpus, n_sources, tavily_logs, had_err = search_tavily_sources(platforms, search_depth=tavily_depth)
     debug_sources.extend(tavily_logs)
@@ -584,14 +594,97 @@ def search_streaming_sources(
         debug_sources.append("🔄 Attivazione fallback automatico DuckDuckGo + Jina Reader...")
         fb_corpus, fb_sources, ddg_logs = search_duckduckgo_jina_sources(platforms)
         debug_sources.extend(ddg_logs)
-        if fb_corpus.strip():
-            merged_corpus = "\n\n==============================\n\n".join(
-                [b for b in [corpus.strip(), fb_corpus.strip()] if b]
-            )
-            return merged_corpus, n_sources + fb_sources, debug_sources, "Tavily + DuckDuckGo/Jina"
-        return corpus, n_sources, debug_sources, "Tavily (fallback vuoto)"
+        merged_parts = [b for b in [corpus.strip(), fb_corpus.strip()] if b]
+        merged_corpus = "\n\n==============================\n\n".join(merged_parts)
+        total_src = n_sources + fb_sources
+        engine = "Tavily + DuckDuckGo/Jina" if fb_corpus.strip() else "Tavily"
 
-    return corpus, n_sources, debug_sources, "Tavily"
+        if not merged_corpus.strip():
+            debug_sources.append("🔄 Ricerca web vuota: attivo fallback TMDB Discover Italia...")
+            tmdb_corpus, tmdb_cnt, tmdb_logs = search_tmdb_streaming_fallback(platforms, days_window)
+            debug_sources.extend(tmdb_logs)
+            if tmdb_corpus.strip():
+                return tmdb_corpus, total_src + tmdb_cnt, debug_sources, f"{engine} + TMDB Discover"
+
+        final_corpus = merged_corpus
+        final_src = total_src
+        final_engine = engine
+    else:
+        final_corpus = corpus
+        final_src = n_sources
+        final_engine = "Tavily"
+
+    if TMDB_API_KEY:
+        tmdb_corpus, tmdb_cnt, tmdb_logs = search_tmdb_streaming_fallback(platforms, days_window)
+        debug_sources.extend(tmdb_logs)
+        if tmdb_corpus.strip():
+            parts = [p for p in [final_corpus.strip(), tmdb_corpus.strip()] if p]
+            final_corpus = "\n\n==============================\n\n".join(parts)
+            final_src += tmdb_cnt
+            final_engine = f"{final_engine} + TMDB Discover"
+
+    return final_corpus, final_src, debug_sources, final_engine
+
+def search_tmdb_streaming_fallback(platforms: list, days_window: int = 14) -> tuple[str, int, list]:
+    if not TMDB_API_KEY:
+        return "", 0, ["⚠️ Fallback TMDB Discover non disponibile: TMDB_API_KEY mancante."]
+
+    provider_map = {}
+    if "Netflix" in platforms:
+        provider_map["Netflix"] = "8"
+    if "Prime Video" in platforms:
+        provider_map["Prime Video"] = "119"
+
+    if not provider_map:
+        return "", 0, []
+
+    now = datetime.now()
+    date_from = (now - timedelta(days=max(days_window, 14))).strftime("%Y-%m-%d")
+    date_to = (now + timedelta(days=21)).strftime("%Y-%m-%d")
+
+    blocks = []
+    logs = []
+    count = 0
+
+    for plat_name, prov_id in provider_map.items():
+        for media_kind, date_gte_key, date_lte_key, label_type in [
+            ("movie", "release_date.gte", "release_date.lte", "Film"),
+            ("tv", "first_air_date.gte", "first_air_date.lte", "Serie TV"),
+        ]:
+            try:
+                url = f"https://api.themoviedb.org/3/discover/{media_kind}"
+                params = {
+                    "api_key": TMDB_API_KEY,
+                    "language": "it-IT",
+                    "watch_region": "IT",
+                    "with_watch_providers": prov_id,
+                    date_gte_key: date_from,
+                    date_lte_key: date_to,
+                    "sort_by": "popularity.desc",
+                    "page": 1,
+                }
+                r = requests.get(url, params=params, timeout=12)
+                if r.status_code != 200:
+                    logs.append(f"⚠️ TMDB Discover {plat_name} ({label_type}): HTTP {r.status_code}")
+                    continue
+                rows = r.json().get("results", [])[:8]
+                if rows:
+                    lines = []
+                    for row in rows:
+                        title = row.get("title") or row.get("name") or ""
+                        rdate = row.get("release_date") or row.get("first_air_date") or ""
+                        if title:
+                            lines.append(f"- {title} ({label_type}, data: {rdate})")
+                            count += 1
+                    if lines:
+                        logs.append(f"✅ [TMDB Discover] {plat_name} {label_type}: {len(lines)} titoli")
+                        blocks.append(
+                            f"FONTE [{plat_name}]: Catalogo {plat_name} Italia ({label_type})\n" + "\n".join(lines)
+                        )
+            except Exception as exc:
+                logs.append(f"❌ Errore TMDB Discover {plat_name} ({label_type}): {exc}")
+
+    return "\n\n==============================\n\n".join(blocks), count, logs
 
 # ==============================================================================
 # 2. MULTI-AGENT AI EXTRACTION (GEMINI + GROQ + GROK xAI ATTIVI 2026)

@@ -809,6 +809,53 @@ def build_consensus_and_filter(
     )
     return validated_list, filtered_old_count, agent_counts
 
+
+
+def _is_upcoming_release(item: dict, today_str: str) -> bool:
+    rel = str(item.get("release_date") or "").strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", rel):
+        return rel > today_str
+    return False
+
+
+def _render_movie_cards(items_list: list) -> None:
+    for item in items_list:
+        plat_cls = "b-netflix" if item["platform"] == "Netflix" else "b-prime"
+        conf_cls = "b-high" if item["confidence"] == "Alta" else "b-med"
+        new_badge = '<span class="badge b-new">NUOVO</span>' if item.get("is_new") else ""
+        safe_poster = html.escape(item.get("poster_url", ""), quote=True)
+        poster_html = (
+            f'<img src="{safe_poster}" class="movie-poster" />'
+            if safe_poster
+            else '<div class="movie-poster"></div>'
+        )
+        safe_title = html.escape(str(item.get("title", "")))
+        safe_platform = html.escape(str(item.get("platform", "")))
+        safe_type = html.escape(str(item.get("media_type", "")))
+        safe_conf = html.escape(str(item.get("confidence", "")))
+        agents_str = html.escape(" + ".join(item.get("agents_list", [])))
+        tmdb_vote = f"⭐ {item['vote_average']}" if item.get("vote_average", 0) > 0 else "⭐ N/D"
+        rel_txt = html.escape(str(item.get("release_date") or "Data recente"))
+        safe_overview = html.escape(str(item.get("overview", "")))
+
+        card_html = (
+            f'<div class="movie-card">'
+            f'{poster_html}'
+            f'<div class="movie-body">'
+            f'<div class="movie-title">{safe_title}</div>'
+            f'<div class="badge-row">'
+            f'{new_badge}'
+            f'<span class="badge {plat_cls}">{safe_platform}</span>'
+            f'<span class="badge b-type">{safe_type}</span>'
+            f'<span class="badge {conf_cls}">Attendibilità {safe_conf}</span>'
+            f'</div>'
+            f'<div class="movie-meta">📅 {rel_txt} • {tmdb_vote} • AI: {agents_str}</div>'
+            f'<div class="movie-overview">{safe_overview}</div>'
+            f'</div>'
+            f'</div>'
+        )
+        st.markdown(card_html, unsafe_allow_html=True)
+
 # ==============================================================================
 # INTERFACCIA STREAMLIT (MOBILE-OPTIMIZED)
 # ==============================================================================
@@ -972,44 +1019,26 @@ with tab_live:
                 continue
             filtered.append(r)
 
-        st.write(f"Visualizzati **{len(filtered)}** titoli:")
+        today_iso = datetime.now().strftime("%Y-%m-%d")
+        released_items = [x for x in filtered if not _is_upcoming_release(x, today_iso)]
+        upcoming_items = [x for x in filtered if _is_upcoming_release(x, today_iso)]
 
-        for item in filtered:
-            plat_cls = "b-netflix" if item["platform"] == "Netflix" else "b-prime"
-            conf_cls = "b-high" if item["confidence"] == "Alta" else "b-med"
-            new_badge = '<span class="badge b-new">NUOVO</span>' if item.get("is_new") else ""
-            safe_poster = html.escape(item.get("poster_url", ""), quote=True)
-            poster_html = (
-                f'<img src="{safe_poster}" class="movie-poster" />'
-                if safe_poster
-                else '<div class="movie-poster"></div>'
-            )
-            safe_title = html.escape(str(item.get("title", "")))
-            safe_platform = html.escape(str(item.get("platform", "")))
-            safe_type = html.escape(str(item.get("media_type", "")))
-            safe_conf = html.escape(str(item.get("confidence", "")))
-            agents_str = html.escape(" + ".join(item.get("agents_list", [])))
-            tmdb_vote = f"⭐ {item['vote_average']}" if item.get("vote_average", 0) > 0 else "⭐ N/D"
-            rel_txt = html.escape(str(item.get("release_date") or "Data recente"))
-            safe_overview = html.escape(str(item.get("overview", "")))
+        st.write(
+            f"Visualizzati **{len(filtered)}** titoli: "
+            f"**{len(released_items)}** già usciti • **{len(upcoming_items)}** in arrivo"
+        )
 
-            card_html = (
-                f'<div class="movie-card">'
-                f'{poster_html}'
-                f'<div class="movie-body">'
-                f'<div class="movie-title">{safe_title}</div>'
-                f'<div class="badge-row">'
-                f'{new_badge}'
-                f'<span class="badge {plat_cls}">{safe_platform}</span>'
-                f'<span class="badge b-type">{safe_type}</span>'
-                f'<span class="badge {conf_cls}">Attendibilità {safe_conf}</span>'
-                f'</div>'
-                f'<div class="movie-meta">📅 {rel_txt} • {tmdb_vote} • AI: {agents_str}</div>'
-                f'<div class="movie-overview">{safe_overview}</div>'
-                f'</div>'
-                f'</div>'
-            )
-            st.markdown(card_html, unsafe_allow_html=True)
+        st.markdown("### ✅ Già usciti")
+        if released_items:
+            _render_movie_cards(released_items)
+        else:
+            st.caption("Nessun titolo già uscito con i filtri attuali.")
+
+        st.markdown("### 🗓️ In arrivo")
+        if upcoming_items:
+            _render_movie_cards(upcoming_items)
+        else:
+            st.caption("Nessun titolo in arrivo con i filtri attuali.")
 
         exp_col1, exp_col2 = st.columns(2)
         clean_export = [

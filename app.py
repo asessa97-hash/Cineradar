@@ -412,45 +412,44 @@ def _fetch_jina_markdown(url: str, max_chars: int = 4500) -> str:
 BLOCKED_DOMAINS = (
     "foxnews.com", "fox.com", "eporner.com", "pornhub.com", "xvideos.com", "xnxx.com",
     "redtube.com", "youporn.com", "tiktok.com", "instagram.com", "facebook.com",
-)
-
-TRUSTED_STREAMING_DOMAINS = (
-    "movieplayer.it", "comingsoon.it", "badtaste.it", "everyeye.it", "multiplayer.it",
-    "ciakmagazine.it", "tg24.sky.it", "sorrisi.com", "wired.it", "gqitalia.it",
-    "vanityfair.it", "cinematographe.it", "hdblog.it", "justwatch.com", "netflix.com",
-    "primevideo.com", "amazon.it",
+    "dictionary.reverso.net", "reverso.net", "treccani.it", "wordreference.com",
+    "wikipedia.org", "corriere.it", "repubblica.it", "ansa.it", "gazzetta.it",
 )
 
 
-def _is_blocked_or_irrelevant_source(url: str, title: str, snippet: str, platform_name: str = "") -> bool:
+def _has_platform_mention(text: str, platform_name: str) -> bool:
+    low = (text or "").lower()
+    if platform_name == "Netflix":
+        return "netflix" in low
+    if platform_name == "Prime Video":
+        return ("prime video" in low) or ("amazon prime" in low) or ("prime" in low and "video" in low)
+    return ("netflix" in low) or ("prime video" in low) or ("amazon prime" in low)
+
+
+def _is_blocked_or_irrelevant_source(
+    url: str, title: str, snippet: str, platform_name: str = "", fetched_text: str = ""
+) -> bool:
     u = (url or "").lower()
     t = (title or "").lower()
     s = (snippet or "").lower()
-    combined = f"{u} {t} {s}"
+    f = (fetched_text or "").lower()
+    combined = f"{u} {t} {s} {f}"
 
     if any(dom in u for dom in BLOCKED_DOMAINS):
         return True
 
-    adult_keywords = (
+    if "/cinema/calendariouscite" in u and not _has_platform_mention(combined, platform_name):
+        return True
+
+    blocked_keywords = (
         "porn", "xxx", "nsfw", "camgirl", "escort", "erotic", "hentai",
-        "fox news", "breaking news", "us news",
+        "fox news", "breaking news", "us news", "dictionary", "translation",
+        "coniugazione", "sinonimi", "meteo", "oroscopo", "elezioni",
     )
-    if any(kw in combined for kw in adult_keywords):
+    if any(kw in combined for kw in blocked_keywords):
         return True
 
-    streaming_signals = (
-        "netflix", "prime video", "amazon prime", "film", "serie tv",
-        "stagione", "catalogo", "uscite", "arrivi", "streaming", "episodi",
-    )
-    has_trusted_domain = any(dom in u for dom in TRUSTED_STREAMING_DOMAINS)
-    has_signal = any(sig in combined for sig in streaming_signals)
-
-    if not has_trusted_domain and not has_signal:
-        return True
-
-    if platform_name == "Netflix" and "prime video" in t and "netflix" not in combined:
-        return True
-    if platform_name == "Prime Video" and "netflix" in t and "prime" not in combined:
+    if not _has_platform_mention(f"{u} {t} {s}", platform_name) and not _has_platform_mention(f, platform_name):
         return True
 
     return False
@@ -512,23 +511,15 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
 
     platform_queries: list[tuple[str, str]] = []
     if "Netflix" in platforms:
-        platform_queries.append((
-            "Netflix",
-            f'site:movieplayer.it OR site:comingsoon.it OR site:badtaste.it uscite Netflix {mese_corrente} {anno_corrente}',
-        ))
-        platform_queries.append((
-            "Netflix",
-            f'Netflix Italia uscite film serie tv {mese_corrente} {anno_corrente}',
-        ))
+        platform_queries.extend([
+            ("Netflix", f"uscite Netflix Italia {mese_corrente} {anno_corrente} film serie tv"),
+            ("Netflix", f"nuovi arrivi Netflix {mese_corrente} {anno_corrente} movieplayer comingsoon"),
+        ])
     if "Prime Video" in platforms:
-        platform_queries.append((
-            "Prime Video",
-            f'site:movieplayer.it OR site:comingsoon.it OR site:badtaste.it uscite Prime Video {mese_corrente} {anno_corrente}',
-        ))
-        platform_queries.append((
-            "Prime Video",
-            f'Prime Video Italia uscite film serie tv {mese_corrente} {anno_corrente}',
-        ))
+        platform_queries.extend([
+            ("Prime Video", f"uscite Prime Video Italia {mese_corrente} {anno_corrente} film serie tv"),
+            ("Prime Video", f"nuovi arrivi Prime Video {mese_corrente} {anno_corrente} movieplayer comingsoon"),
+        ])
 
     collected_blocks = []
     seen_urls = set()
@@ -536,7 +527,7 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
 
     for idx, (plat_name, q) in enumerate(platform_queries):
         if idx > 0:
-            time.sleep(1.0)
+            time.sleep(0.8)
         try:
             results_list = _ddg_text_search(q, max_results=6)
             if not results_list:
@@ -550,13 +541,16 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
                 title = res.get("title", "N/D")
                 snippet = res.get("body") or res.get("snippet") or ""
                 if _is_low_value_title(title) or _is_blocked_or_irrelevant_source(url, title, snippet, plat_name):
-                    debug_sources.append(f"🚫 Scartata fonte non pertinente: {title} - {url}")
+                    debug_sources.append(f"🚫 Scartata: {title} - {url}")
                     continue
-                seen_urls.add(url)
                 md_text = ""
                 if fetched_for_query < 3:
                     md_text = _fetch_jina_markdown(url, max_chars=4500)
                     fetched_for_query += 1
+                if _is_blocked_or_irrelevant_source(url, title, snippet, plat_name, md_text):
+                    debug_sources.append(f"🚫 Scartata (non streaming {plat_name}): {title} - {url}")
+                    continue
+                seen_urls.add(url)
                 body_text = md_text or prioritize_date_lines(snippet, max_chars=2500)
                 src_tag = "DDG+Jina" if md_text else "DDG-snippet"
                 debug_sources.append(f"✅ [{src_tag}] {title} ({len(body_text)} car.) - {url}")
@@ -612,9 +606,9 @@ OBIETTIVO:
 Estrai TUTTI i Film e le Serie TV usciti o in uscita in Italia su {plat_str} nel mese di {mese_corrente} {anno_corrente} (o fine mese precedente) dalle fonti editoriali fornite sotto.
 
 REGOLE DI ESTRAZIONE:
-1. Estrai tutti i titoli associati a una data di uscita o arrivo a catalogo su {plat_str} in Italia.
-2. IGNORA solo i film citati come vecchi consigli generici ("da recuperare", "classici intramontabili") senza indicazione di arrivo recente.
-3. Indica la data di uscita in formato YYYY-MM-DD (se nel testo c'è solo il giorno es. "12 {mese_corrente}", usa "{anno_corrente}-{datetime.now().month:02d}-12"; se c'è solo il mese, usa "{anno_corrente}-{datetime.now().month:02d}-01").
+1. Estrai tutti i Film e le Serie TV menzionati come in arrivo, usciti di recente o nel calendario di {plat_str} in Italia nel periodo attuale.
+2. IGNORA solo i film citati chiaramente come vecchi consigli generici ("da recuperare", "classici intramontabili") senza arrivo recente.
+3. Indica la data di uscita in formato YYYY-MM-DD quando presente (se c'è solo il giorno es. "12 {mese_corrente}", usa "{anno_corrente}-{datetime.now().month:02d}-12"; se la data non è esplicita, usa stringa vuota "").
 4. Se è una nuova stagione di una serie, indicalo nel titolo (es. "Nome Serie - Stagione 2").
 
 Restituisci ESCLUSIVAMENTE un oggetto JSON valido con chiave "items":
@@ -865,7 +859,7 @@ def build_consensus_and_filter(
         if re.match(r"^\d{4}-\d{2}-\d{2}$", entry["release_date"]):
             try:
                 streaming_dt = datetime.strptime(entry["release_date"], "%Y-%m-%d")
-                if streaming_dt < cutoff_past or streaming_dt > cutoff_future:
+                if streaming_dt < (now - timedelta(days=90)) or streaming_dt > (now + timedelta(days=60)):
                     filtered_old_count += 1
                     continue
             except ValueError:

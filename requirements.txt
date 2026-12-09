@@ -3,3 +3,5 @@ streamlit>=1.41.0
 google-genai>=1.0.0
 tavily-python>=0.5.0
 pandas>=2.2.0
+requests>=2.31.0
+ddgs>=9.0.0

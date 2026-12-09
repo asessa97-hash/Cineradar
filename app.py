@@ -1,4 +1,5 @@
 import os
+import html
 import textwrap
 import re
 import json
@@ -852,31 +853,37 @@ with tab_live:
             plat_cls = "b-netflix" if item["platform"] == "Netflix" else "b-prime"
             conf_cls = "b-high" if item["confidence"] == "Alta" else "b-med"
             new_badge = '<span class="badge b-new">NUOVO</span>' if item.get("is_new") else ""
+            safe_poster = html.escape(item.get("poster_url", ""), quote=True)
             poster_html = (
-                f'<img src="{item["poster_url"]}" class="movie-poster" />'
-                if item.get("poster_url")
+                f'<img src="{safe_poster}" class="movie-poster" />'
+                if safe_poster
                 else '<div class="movie-poster"></div>'
             )
-            agents_str = " + ".join(item.get("agents_list", []))
+            safe_title = html.escape(str(item.get("title", "")))
+            safe_platform = html.escape(str(item.get("platform", "")))
+            safe_type = html.escape(str(item.get("media_type", "")))
+            safe_conf = html.escape(str(item.get("confidence", "")))
+            agents_str = html.escape(" + ".join(item.get("agents_list", [])))
             tmdb_vote = f"⭐ {item['vote_average']}" if item.get("vote_average", 0) > 0 else "⭐ N/D"
-            rel_txt = item.get("release_date") or "Data recente"
+            rel_txt = html.escape(str(item.get("release_date") or "Data recente"))
+            safe_overview = html.escape(str(item.get("overview", "")))
 
-            card_html = textwrap.dedent(f"""
-            <div class="movie-card">
-                {poster_html}
-                <div class="movie-body">
-                    <div class="movie-title">{item['title']}</div>
-                    <div class="badge-row">
-                        {new_badge}
-                        <span class="badge {plat_cls}">{item['platform']}</span>
-                        <span class="badge b-type">{item['media_type']}</span>
-                        <span class="badge {conf_cls}">Attendibilità {item['confidence']}</span>
-                    </div>
-                    <div class="movie-meta">📅 {rel_txt} • {tmdb_vote} • AI: {agents_str}</div>
-                    <div class="movie-overview">{item.get('overview', '')}</div>
-                </div>
-            </div>
-            """).strip()
+            card_html = (
+                f'<div class="movie-card">'
+                f'{poster_html}'
+                f'<div class="movie-body">'
+                f'<div class="movie-title">{safe_title}</div>'
+                f'<div class="badge-row">'
+                f'{new_badge}'
+                f'<span class="badge {plat_cls}">{safe_platform}</span>'
+                f'<span class="badge b-type">{safe_type}</span>'
+                f'<span class="badge {conf_cls}">Attendibilità {safe_conf}</span>'
+                f'</div>'
+                f'<div class="movie-meta">📅 {rel_txt} • {tmdb_vote} • AI: {agents_str}</div>'
+                f'<div class="movie-overview">{safe_overview}</div>'
+                f'</div>'
+                f'</div>'
+            )
             st.markdown(card_html, unsafe_allow_html=True)
 
         exp_col1, exp_col2 = st.columns(2)

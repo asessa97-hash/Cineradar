@@ -409,32 +409,136 @@ def _fetch_jina_markdown(url: str, max_chars: int = 4500) -> str:
     return ""
 
 
-def _ddg_text_search(query: str, max_results: int = 5) -> list[dict]:
-    try:
-        from ddgs import DDGS  # type: ignore
-        with DDGS() as ddgs:
-            return list(ddgs.text(query, region="it-it", max_results=max_results)) or []
-    except ImportError:
-        pass
+BLOCKED_DOMAINS = (
+    "foxnews.com", "fox.com", "eporner.com", "pornhub.com", "xvideos.com", "xnxx.com",
+    "redtube.com", "youporn.com", "tiktok.com", "instagram.com", "facebook.com",
+)
+
+TRUSTED_STREAMING_DOMAINS = (
+    "movieplayer.it", "comingsoon.it", "badtaste.it", "everyeye.it", "multiplayer.it",
+    "ciakmagazine.it", "tg24.sky.it", "sorrisi.com", "wired.it", "gqitalia.it",
+    "vanityfair.it", "cinematographe.it", "hdblog.it", "justwatch.com", "netflix.com",
+    "primevideo.com", "amazon.it",
+)
+
+
+def _is_blocked_or_irrelevant_source(url: str, title: str, snippet: str, platform_name: str = "") -> bool:
+    u = (url or "").lower()
+    t = (title or "").lower()
+    s = (snippet or "").lower()
+    combined = f"{u} {t} {s}"
+
+    if any(dom in u for dom in BLOCKED_DOMAINS):
+        return True
+
+    adult_keywords = (
+        "porn", "xxx", "nsfw", "camgirl", "escort", "erotic", "hentai",
+        "fox news", "breaking news", "us news",
+    )
+    if any(kw in combined for kw in adult_keywords):
+        return True
+
+    streaming_signals = (
+        "netflix", "prime video", "amazon prime", "film", "serie tv",
+        "stagione", "catalogo", "uscite", "arrivi", "streaming", "episodi",
+    )
+    has_trusted_domain = any(dom in u for dom in TRUSTED_STREAMING_DOMAINS)
+    has_signal = any(sig in combined for sig in streaming_signals)
+
+    if not has_trusted_domain and not has_signal:
+        return True
+
+    if platform_name == "Netflix" and "prime video" in t and "netflix" not in combined:
+        return True
+    if platform_name == "Prime Video" and "netflix" in t and "prime" not in combined:
+        return True
+
+    return False
+
+
+def _ddg_text_search(query: str, max_results: int = 6) -> list[dict]:
+    last_exc = None
+    for backend in ("api", "html", "lite", "auto"):
+        try:
+            from ddgs import DDGS  # type: ignore
+            with DDGS() as ddgs:
+                rows = list(
+                    ddgs.text(
+                        query,
+                        region="it-it",
+                        safesearch="strict",
+                        backend=backend,
+                        max_results=max_results,
+                    )
+                )
+                if rows:
+                    return rows
+        except ImportError:
+            break
+        except TypeError:
+            try:
+                from ddgs import DDGS  # type: ignore
+                with DDGS() as ddgs:
+                    rows = list(ddgs.text(query, region="it-it", max_results=max_results))
+                    if rows:
+                        return rows
+            except Exception as exc:
+                last_exc = exc
+        except Exception as exc:
+            last_exc = exc
+
     try:
         from duckduckgo_search import DDGS  # type: ignore
         with DDGS() as ddgs:
-            return list(ddgs.text(query, region="it-it", max_results=max_results)) or []
+            rows = list(ddgs.text(query, region="it-it", safesearch="strict", max_results=max_results))
+            if rows:
+                return rows
     except ImportError:
+        if last_exc:
+            raise last_exc
         raise ImportError("Installa 'ddgs' (o 'duckduckgo-search') per abilitare il fallback DuckDuckGo.")
+    except Exception as exc:
+        last_exc = exc
+
+    if last_exc:
+        raise last_exc
+    return []
 
 
 def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
-    queries = _build_streaming_queries(platforms)
+    now = datetime.now()
+    mese_corrente = MESI_IT[now.month]
+    anno_corrente = now.year
+
+    platform_queries: list[tuple[str, str]] = []
+    if "Netflix" in platforms:
+        platform_queries.append((
+            "Netflix",
+            f'site:movieplayer.it OR site:comingsoon.it OR site:badtaste.it uscite Netflix {mese_corrente} {anno_corrente}',
+        ))
+        platform_queries.append((
+            "Netflix",
+            f'Netflix Italia uscite film serie tv {mese_corrente} {anno_corrente}',
+        ))
+    if "Prime Video" in platforms:
+        platform_queries.append((
+            "Prime Video",
+            f'site:movieplayer.it OR site:comingsoon.it OR site:badtaste.it uscite Prime Video {mese_corrente} {anno_corrente}',
+        ))
+        platform_queries.append((
+            "Prime Video",
+            f'Prime Video Italia uscite film serie tv {mese_corrente} {anno_corrente}',
+        ))
+
     collected_blocks = []
     seen_urls = set()
     debug_sources = []
 
-    for idx, q in enumerate(queries):
+    for idx, (plat_name, q) in enumerate(platform_queries):
         if idx > 0:
-            time.sleep(0.8)
+            time.sleep(1.0)
         try:
-            results_list = _ddg_text_search(q, max_results=5)
+            results_list = _ddg_text_search(q, max_results=6)
             if not results_list:
                 debug_sources.append(f"⚠️ Nessun risultato DuckDuckGo per: '{q}'")
                 continue
@@ -444,10 +548,11 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
                 if not url or url in seen_urls:
                     continue
                 title = res.get("title", "N/D")
-                if _is_low_value_title(title):
+                snippet = res.get("body") or res.get("snippet") or ""
+                if _is_low_value_title(title) or _is_blocked_or_irrelevant_source(url, title, snippet, plat_name):
+                    debug_sources.append(f"🚫 Scartata fonte non pertinente: {title} - {url}")
                     continue
                 seen_urls.add(url)
-                snippet = res.get("body") or res.get("snippet") or ""
                 md_text = ""
                 if fetched_for_query < 3:
                     md_text = _fetch_jina_markdown(url, max_chars=4500)
@@ -456,7 +561,7 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
                 src_tag = "DDG+Jina" if md_text else "DDG-snippet"
                 debug_sources.append(f"✅ [{src_tag}] {title} ({len(body_text)} car.) - {url}")
                 if body_text:
-                    collected_blocks.append(f"FONTE: {title} ({url})\n{body_text}")
+                    collected_blocks.append(f"FONTE [{plat_name}]: {title} ({url})\n{body_text}")
         except Exception as e:
             debug_sources.append(f"❌ Errore DuckDuckGo '{q}': {e}")
 

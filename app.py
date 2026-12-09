@@ -306,7 +306,7 @@ MESI_IT = {
     9: "settembre", 10: "ottobre", 11: "novembre", 12: "dicembre",
 }
 
-def prioritize_date_lines(raw_text: str, max_chars: int = 4500) -> str:
+def prioritize_date_lines(raw_text: str, max_chars: int = 6500) -> str:
     if not raw_text:
         return ""
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
@@ -337,11 +337,13 @@ def _build_streaming_queries(platforms: list) -> list[str]:
         queries.extend([
             f"uscite Netflix Italia {mese_corrente} {anno_corrente} calendario film serie tv",
             f"nuovi arrivi Netflix {mese_corrente} {anno_corrente} movieplayer comingsoon",
+            f"film serie tv in uscita Netflix {mese_corrente} {anno_corrente} badtaste everyeye",
         ])
     if "Prime Video" in platforms:
         queries.extend([
             f"uscite Prime Video Italia {mese_corrente} {anno_corrente} calendario film serie tv",
             f"nuovi arrivi Prime Video {mese_corrente} {anno_corrente} movieplayer comingsoon",
+            f"film serie tv in uscita Prime Video {mese_corrente} {anno_corrente} badtaste everyeye",
         ])
     return queries
 
@@ -367,7 +369,7 @@ def search_tavily_sources(platforms: list, search_depth: str = "basic") -> tuple
             resp = client.search(
                 query=q,
                 search_depth=search_depth,
-                max_results=5,
+                max_results=8,
             )
             results_list = resp.get("results", [])
             if not results_list:
@@ -394,7 +396,7 @@ def search_tavily_sources(platforms: list, search_depth: str = "basic") -> tuple
     return full_corpus, len(seen_urls), debug_sources, had_quota_or_api_error
 
 
-def _fetch_jina_markdown(url: str, max_chars: int = 4500) -> str:
+def _fetch_jina_markdown(url: str, max_chars: int = 6500) -> str:
     try:
         jina_url = f"https://r.jina.ai/{url}"
         r = requests.get(
@@ -529,7 +531,7 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
         if idx > 0:
             time.sleep(0.8)
         try:
-            results_list = _ddg_text_search(q, max_results=6)
+            results_list = _ddg_text_search(q, max_results=8)
             if not results_list:
                 debug_sources.append(f"⚠️ Nessun risultato DuckDuckGo per: '{q}'")
                 continue
@@ -544,7 +546,7 @@ def search_duckduckgo_jina_sources(platforms: list) -> tuple[str, int, list]:
                     debug_sources.append(f"🚫 Scartata: {title} - {url}")
                     continue
                 md_text = ""
-                if fetched_for_query < 3:
+                if fetched_for_query < 5:
                     md_text = _fetch_jina_markdown(url, max_chars=4500)
                     fetched_for_query += 1
                 if _is_blocked_or_irrelevant_source(url, title, snippet, plat_name, md_text):
@@ -594,7 +596,7 @@ def search_streaming_sources(
 # ==============================================================================
 # 2. MULTI-AGENT AI EXTRACTION (GEMINI + GROQ + GROK xAI ATTIVI 2026)
 # ==============================================================================
-def build_extraction_prompt(corpus: str, platforms: list, max_corpus_chars: int = 24000) -> str:
+def build_extraction_prompt(corpus: str, platforms: list, max_corpus_chars: int = 34000) -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
     mese_corrente = MESI_IT[datetime.now().month]
     anno_corrente = datetime.now().year

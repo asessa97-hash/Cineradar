@@ -2,7 +2,7 @@ from difflib import SequenceMatcher
 import html
 import json
 import re
-import sqlite3
+import sqlite
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed

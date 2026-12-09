@@ -11,11 +11,11 @@ import streamlit as st
 from tavily import TavilyClient
 
 # ==============================================================================
-# CINERADAR v8.0 - OSINT STREAMING ENGINE (NETFLIX & PRIME VIDEO ITALIA)
+# CINERADAR v8.1 - OSINT STREAMING ENGINE (NETFLIX & PRIME VIDEO ITALIA)
 # ==============================================================================
 
 st.set_page_config(
-    page_title="CineRadar 8.0 | OSINT Streaming",
+    page_title="CineRadar 8.1 | OSINT Streaming",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -262,32 +262,15 @@ def get_history_df() -> pd.DataFrame:
     return df
 
 # ==============================================================================
-# 1. TAVILY OSINT SEARCH (QUERY MIRATE AI CALENDARI EDITORIALI + BUDGET ESTESO)
+# 1. TAVILY OSINT SEARCH (SENZA BLOCCHI METADATI + PRIORITÀ DATE)
 # ==============================================================================
-TRUSTED_DOMAINS = [
-    "movieplayer.it",
-    "comingsoon.it",
-    "badtaste.it",
-    "wired.it",
-    "smartworld.it",
-    "justwatch.com",
-    "ciakmagazine.it",
-    "sorrisi.com",
-    "everyeye.it",
-    "tg24.sky.it",
-]
-
 MESI_IT = {
     1: "gennaio", 2: "febbraio", 3: "marzo", 4: "aprile",
     5: "maggio", 6: "giugno", 7: "luglio", 8: "agosto",
     9: "settembre", 10: "ottobre", 11: "novembre", 12: "dicembre",
 }
 
-def prioritize_date_lines(raw_text: str, max_chars: int = 4200) -> str:
-    """
-    Estrae e dà priorità alle righe/paragrafi che contengono date, giorni del mese
-    o elenchi puntati delle uscite, evitando che i titoli vengano tagliati fuori.
-    """
+def prioritize_date_lines(raw_text: str, max_chars: int = 4500) -> str:
     if not raw_text:
         return ""
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
@@ -309,7 +292,7 @@ def prioritize_date_lines(raw_text: str, max_chars: int = 4200) -> str:
     combined = "\n".join(high_prio + ["---"] + normal)
     return combined[:max_chars]
 
-def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str, int]:
+def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str, int, list]:
     if not TAVILY_API_KEY:
         raise ValueError("TAVILY_API_KEY mancante nei Secrets.")
 
@@ -317,84 +300,79 @@ def search_streaming_osint(platforms: list, days_window: int = 14) -> tuple[str,
     now = datetime.now()
     mese_corrente = MESI_IT[now.month]
     anno_corrente = now.year
-    prev_month_dt = now - timedelta(days=20)
-    mese_prec = MESI_IT[prev_month_dt.month]
 
     queries = []
     if "Netflix" in platforms:
         queries.extend([
-            f"uscite Netflix Italia {mese_corrente} {anno_corrente} calendario film serie",
-            f"nuovi arrivi Netflix Italia questa settimana {mese_corrente} {anno_corrente}",
-            f"catalogo Netflix Italia novità {mese_prec} {mese_corrente} {anno_corrente}",
+            f"uscite Netflix Italia {mese_corrente} {anno_corrente} film serie tv",
+            f"nuovi arrivi Netflix {mese_corrente} {anno_corrente} movieplayer OR comingsoon OR badtaste OR wired",
         ])
     if "Prime Video" in platforms:
         queries.extend([
-            f"uscite Prime Video Italia {mese_corrente} {anno_corrente} calendario film serie",
-            f"nuovi arrivi Amazon Prime Video Italia questa settimana {mese_corrente} {anno_corrente}",
-            f"catalogo Prime Video Italia novità {mese_prec} {mese_corrente} {anno_corrente}",
+            f"uscite Prime Video Italia {mese_corrente} {anno_corrente} film serie tv",
+            f"nuovi arrivi Prime Video {mese_corrente} {anno_corrente} movieplayer OR comingsoon OR badtaste OR wired",
         ])
 
     collected_blocks = []
     seen_urls = set()
+    debug_sources = []
 
     for q in queries:
         try:
+            # Non usiamo include_domains o days rigidi perché Tavily scarta molti siti italiani privi di meta-date
             resp = client.search(
                 query=q,
                 search_depth="advanced",
                 max_results=6,
-                days=max(days_window, 21),
-                include_domains=TRUSTED_DOMAINS,
             )
             for res in resp.get("results", []):
                 url = res.get("url", "")
-                if url in seen_urls:
+                if not url or url in seen_urls:
                     continue
-                title_lower = res.get("title", "").lower()
-                # Scarta preventivamente articoli esca SEO
+                title = res.get("title", "N/D")
+                title_lower = title.lower()
                 if any(bad in title_lower for bad in ["migliori film", "da vedere assolutamente", "classifica", "top 10"]):
                     continue
                 seen_urls.add(url)
-                cleaned_content = prioritize_date_lines(res.get("content", ""), max_chars=4200)
+                debug_sources.append(f"{title} ({url})")
+                cleaned_content = prioritize_date_lines(res.get("content", ""), max_chars=4500)
                 if cleaned_content:
-                    collected_blocks.append(
-                        f"FONTE: {res.get('title', 'N/D')} ({url})\n{cleaned_content}"
-                    )
-        except Exception:
-            continue
+                    collected_blocks.append(f"FONTE: {title} ({url})\n{cleaned_content}")
+        except Exception as e:
+            debug_sources.append(f"Errore query '{q}': {e}")
 
     full_corpus = "\n\n==============================\n\n".join(collected_blocks)
-    return full_corpus, len(seen_urls)
+    return full_corpus, len(seen_urls), debug_sources
 
 # ==============================================================================
 # 2. MULTI-AGENT AI EXTRACTION (PROMPT ANTI-SEO + JSON STRUTTURATO)
 # ==============================================================================
 def build_extraction_prompt(corpus: str, platforms: list, days_window: int) -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
+    mese_corrente = MESI_IT[datetime.now().month]
+    anno_corrente = datetime.now().year
     plat_str = " e ".join(platforms)
     return f"""Sei un analista OSINT specializzato nelle uscite streaming ufficiali in ITALIA ({plat_str}).
-Data odierna: {today_str}. Finestra di interesse: ultimi {days_window} giorni e prossime uscite imminenti (entro 7 giorni).
+Data odierna: {today_str} ({mese_corrente} {anno_corrente}).
 
 OBIETTIVO:
-Estrai TUTTI i Film e le Serie TV appena usciti o in uscita in Italia su {plat_str} dai calendari editoriali forniti sotto.
+Estrai TUTTI i Film e le Serie TV usciti o in uscita in Italia su {plat_str} nel mese di {mese_corrente} {anno_corrente} (o fine mese precedente) dalle fonti editoriali fornite sotto.
 
-REGOLE RIGIDE DI ATTENDIBILITÀ (ZERO FALSI POSITIVI):
-1. Estrai SOLO titoli con una reale uscita o arrivo a catalogo in Italia nel periodo indicato.
-2. IGNORA categoricamente film vecchi citati solo come consigli generici ("da recuperare", "migliori film", "cult") privi di una data specifica di arrivo su {plat_str} nel mese corrente/precedente.
-3. NON inventare titoli e NON includere uscite solo USA o solo al cinema.
-4. Indica la data di uscita su piattaforma in formato YYYY-MM-DD (se nel testo c'è solo il giorno e mese, deduci l'anno {datetime.now().year}).
-5. Se è una nuova stagione di una serie, indicalo nel titolo (es. "Nome Serie - Stagione 2").
+REGOLE DI ESTRAZIONE:
+1. Estrai tutti i titoli associati a una data di uscita o arrivo a catalogo su {plat_str} in Italia.
+2. IGNORA solo i film citati come vecchi consigli generici ("da recuperare", "classici intramontabili") senza indicazione di arrivo recente.
+3. Indica la data di uscita in formato YYYY-MM-DD (se nel testo c'è solo il giorno es. "12 {mese_corrente}", usa "{anno_corrente}-{datetime.now().month:02d}-12"; se c'è solo il mese, usa "{anno_corrente}-{datetime.now().month:02d}-01").
+4. Se è una nuova stagione di una serie, indicalo nel titolo (es. "Nome Serie - Stagione 2").
 
-Restituisci ESCLUSIVAMENTE un array JSON valido (senza markdown, senza testo prima o dopo) con questo schema:
+Restituisci ESCLUSIVAMENTE un array JSON valido (senza markdown, senza testo prima o dopo):
 [
   {{
     "title": "Titolo Ufficiale Italiano",
-    "original_title": "Eventuale titolo originale se citato, altrimenti stringa vuota",
+    "original_title": "Titolo originale se presente, altrimenti stringa vuota",
     "platform": "Netflix oppure Prime Video",
     "media_type": "Film oppure Serie TV",
     "release_date": "YYYY-MM-DD",
-    "explicit_catalog_addition": true,
-    "source_hint": "Nome testata o breve conferma"
+    "source_hint": "Nome testata"
   }}
 ]
 
@@ -474,6 +452,8 @@ def call_grok(prompt: str) -> tuple[str, list]:
         return "Grok", []
 
 def run_parallel_agents(corpus: str, platforms: list, days_window: int) -> dict:
+    if not corpus.strip():
+        return {"Gemini": [], "Groq": [], "Grok": []}
     prompt = build_extraction_prompt(corpus, platforms, days_window)
     results = {}
     with ThreadPoolExecutor(max_workers=3) as executor:
@@ -542,8 +522,15 @@ def build_consensus_and_filter(
     for agent_name, items in agent_outputs.items():
         for raw_item in items:
             title = str(raw_item.get("title", "")).strip()
-            platform = str(raw_item.get("platform", "")).strip()
-            if not title or platform not in ("Netflix", "Prime Video"):
+            plat_raw = str(raw_item.get("platform", "")).strip().lower()
+            if "netflix" in plat_raw:
+                platform = "Netflix"
+            elif "prime" in plat_raw or "amazon" in plat_raw:
+                platform = "Prime Video"
+            else:
+                continue
+
+            if not title:
                 continue
 
             base_key = f"{normalize_title(re.sub(r'stagione.*', '', title, flags=re.I))}_{platform.lower()}"
@@ -554,7 +541,6 @@ def build_consensus_and_filter(
                     "platform": platform,
                     "media_type": raw_item.get("media_type", "Film"),
                     "release_date": str(raw_item.get("release_date", "")).strip(),
-                    "explicit_catalog_addition": bool(raw_item.get("explicit_catalog_addition", True)),
                     "source_hint": str(raw_item.get("source_hint", "")).strip(),
                     "agents": {agent_name},
                 }
@@ -564,9 +550,9 @@ def build_consensus_and_filter(
                     merged[base_key]["release_date"] = str(raw_item["release_date"]).strip()
 
     now = datetime.now()
-    cutoff_past = now - timedelta(days=days_window + 7)
-    cutoff_future = now + timedelta(days=10)
-    old_threshold = now - timedelta(days=540)  # ~18 mesi
+    cutoff_past = now - timedelta(days=max(days_window + 15, 35))
+    cutoff_future = now + timedelta(days=32)  # Include tutto il calendario del mese corrente
+    old_threshold = now - timedelta(days=730)  # ~24 mesi
 
     validated_list = []
     filtered_old_count = 0
@@ -588,10 +574,11 @@ def build_consensus_and_filter(
         tmdb_rel_str = tmdb_data.get("tmdb_release_date", "")
         is_season_sequel = bool(re.search(r"stagione\s*[2-9]\d*", entry["title"], re.IGNORECASE))
 
+        # Filtro anti-riciclo: scarta solo film molto vecchi (>2 anni) estratti da 1 solo agente senza data precisa
         if strict_anti_recycle and tmdb_rel_str and not is_season_sequel:
             try:
                 tmdb_dt = datetime.strptime(tmdb_rel_str[:10], "%Y-%m-%d")
-                if tmdb_dt < old_threshold and len(entry["agents"]) < 2:
+                if tmdb_dt < old_threshold and len(entry["agents"]) < 2 and streaming_dt is None:
                     filtered_old_count += 1
                     continue
             except ValueError:
@@ -633,7 +620,7 @@ init_db()
 st.markdown(
     """
     <div class="cr-header">
-        <div class="cr-title">📡 CineRadar 8.0</div>
+        <div class="cr-title">📡 CineRadar 8.1</div>
         <div class="cr-sub">Motore OSINT Multi-Agente • Calendari Ufficiali & Filtro Anti-Riciclo TMDB</div>
     </div>
     """,
@@ -673,6 +660,7 @@ with st.expander("⚙️ Parametri Scansione OSINT", expanded=True):
 if "last_results" not in st.session_state:
     st.session_state["last_results"] = []
     st.session_state["last_stats"] = {}
+    st.session_state["debug_sources"] = []
 
 if run_btn:
     if not selected_platforms:
@@ -683,7 +671,7 @@ if run_btn:
         seen_before = load_seen_keys()
         with st.status("Esecuzione pipeline OSINT in corso...", expanded=True) as status:
             st.write("🔍 Interrogazione calendari editoriali italiani via Tavily...")
-            corpus, n_sources = search_streaming_osint(selected_platforms, days_window)
+            corpus, n_sources, debug_sources = search_streaming_osint(selected_platforms, days_window)
 
             st.write(f"🧠 Analisi parallela Multi-Agente su {n_sources} fonti selezionate...")
             agent_outputs = run_parallel_agents(corpus, selected_platforms, days_window)
@@ -702,6 +690,7 @@ if run_btn:
             )
 
             st.session_state["last_results"] = results
+            st.session_state["debug_sources"] = debug_sources
             st.session_state["last_stats"] = {
                 "total": len(results),
                 "new": new_count,
@@ -728,11 +717,15 @@ if stats:
             f"Groq ({ag.get('Groq', 0)}) • Grok ({ag.get('Grok', 0)})"
         )
 
+    with st.expander("🔎 Diagnostica Fonti Tavily", expanded=False):
+        for s in st.session_state.get("debug_sources", []):
+            st.write(f"- {s}")
+
 tab_live, tab_history = st.tabs(["🎬 Risultati Scansione", "🗄️ Storico Database"])
 
 with tab_live:
     if not results:
-        st.info("Premi **Avvia Scansione OSINT** per cercare le nuove uscite reali.")
+        st.info("Nessun risultato visualizzato. Se hai appena avviato la scansione, controlla i contatori sopra o l'elenco Diagnostica Fonti Tavily.")
     else:
         f_col1, f_col2, f_col3 = st.columns(3)
         with f_col1:
